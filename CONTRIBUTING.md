@@ -7,6 +7,7 @@ Thanks for your interest in contributing to Securo! This guide will help you get
 1. Fork the repository
 2. Clone your fork: `git clone https://github.com/your-username/securo.git`
 3. Start the stack: `docker compose up --build`
+   - The backend image uses `RUN --mount` (a dependency cache), which needs BuildKit. Docker Engine 23+ and Docker Desktop use it by default, and Podman supports it too. The legacy builder (`DOCKER_BUILDKIT=0`) fails on it; unset that variable to build.
 4. Open [http://localhost:3000](http://localhost:3000)
 
 ## Where to Start
@@ -30,6 +31,10 @@ Good ways to align first:
 - Chat with us on [Discord](https://discord.gg/rUqTKtQ9S4).
 
 Once there's a shared understanding, go ahead and build. Large PRs that arrive without any prior discussion are harder to review and sometimes don't align with where the project is heading, so a quick conversation up front is the best way to make your contribution count.
+
+## Architecture Decisions
+
+The rules the code keeps, and where each feature lives, are in [`AGENTS.md`](AGENTS.md). The reasons behind them are in [`docs/adr/`](docs/adr/README.md): short records of each decision, the code that carries it and the tests that keep it true. Read the ones that touch the area you are changing; if your change makes or changes an architecture decision, add an ADR in the same pull request.
 
 ## Using AI
 

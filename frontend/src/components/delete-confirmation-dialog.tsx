@@ -19,6 +19,8 @@ type DeleteConfirmationDialogProps = {
   onClose: () => void
   onCancel?: () => void
   onConfirm: () => void
+  /** Confirm button text, for an action that removes something without deleting it. */
+  confirmLabel?: string
 }
 
 export function DeleteConfirmationDialog({
@@ -29,6 +31,7 @@ export function DeleteConfirmationDialog({
   onClose,
   onCancel = onClose,
   onConfirm,
+  confirmLabel,
 }: DeleteConfirmationDialogProps) {
   const { t } = useTranslation()
 
@@ -49,8 +52,8 @@ export function DeleteConfirmationDialog({
             {t('common.cancel')}
           </Button>
           <Button variant="destructive" onClick={onConfirm} disabled={isPending}>
-            <Trash2 size={14} className="mr-1" />
-            {t('common.delete')}
+            <Trash2 size={14} className="me-1" />
+            {confirmLabel ?? t('common.delete')}
           </Button>
         </DialogFooter>
       </DialogContent>

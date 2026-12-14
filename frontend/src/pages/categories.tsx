@@ -25,6 +25,8 @@ import { invalidateCategoryQueries } from '@/lib/invalidate-queries'
 import { CategoryIcon } from '@/components/category-icon'
 import { CategorySelect } from '@/components/category-select'
 import { IconPicker } from '@/components/icon-picker'
+import { ColorField } from '@/components/color-field'
+import { parseColor } from '@/lib/color'
 import { useWorkspace } from '@/contexts/workspace-context'
 
 function SectionCard({ children }: { children: React.ReactNode }) {
@@ -46,6 +48,9 @@ function SectionHeader({ title, titleExtra, action }: { title: string; titleExtr
   )
 }
 
+const DEFAULT_CATEGORY_COLOR = '#6366f1'
+const DEFAULT_GROUP_COLOR = '#6b7280'
+
 export default function CategoriesPage() {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -53,13 +58,18 @@ export default function CategoriesPage() {
   const [catDialogOpen, setCatDialogOpen] = useState(false)
   const [editingCat, setEditingCat] = useState<Category | null>(null)
   const [formIcon, setFormIcon] = useState('circle-help')
-  const [formColor, setFormColor] = useState('#6366f1')
+  const [formColor, setFormColor] = useState(DEFAULT_CATEGORY_COLOR)
+  const [formColorValid, setFormColorValid] = useState(true)
+  // Set once the person picks a color by hand; until then a new category's
+  // color follows the group chosen for it.
+  const [formColorPicked, setFormColorPicked] = useState(false)
   const [formTreatAsTransfer, setFormTreatAsTransfer] = useState(false)
   const [formIgnoreTransfer, setFormIgnoreTransfer] = useState(false)
   const [groupDialogOpen, setGroupDialogOpen] = useState(false)
   const [editingGroup, setEditingGroup] = useState<CategoryGroup | null>(null)
   const [groupFormIcon, setGroupFormIcon] = useState('folder')
-  const [groupFormColor, setGroupFormColor] = useState('#6B7280')
+  const [groupFormColor, setGroupFormColor] = useState(DEFAULT_GROUP_COLOR)
+  const [groupFormColorValid, setGroupFormColorValid] = useState(true)
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set())
   const [deletingCategory, setDeletingCategory] = useState<Category | null>(null)
   const [deletingGroup, setDeletingGroup] = useState<CategoryGroup | null>(null)
@@ -236,7 +246,11 @@ export default function CategoriesPage() {
   const openCatDialog = (cat: Category | null) => {
     setEditingCat(cat)
     setFormIcon(cat?.icon ?? 'circle-help')
-    setFormColor(cat?.color ?? '#6366f1')
+    // A color saved before the API checked it may not be a color at all; it
+    // opens as the default rather than as an error that holds Save.
+    setFormColor(parseColor(cat?.color ?? '') ?? DEFAULT_CATEGORY_COLOR)
+    setFormColorValid(true)
+    setFormColorPicked(false)
     setFormTreatAsTransfer(cat?.treat_as_transfer ?? false)
     setFormIgnoreTransfer(cat?.is_ignored ?? false)
     setCatDialogOpen(true)
@@ -245,7 +259,8 @@ export default function CategoriesPage() {
   const openGroupDialog = (group: CategoryGroup | null) => {
     setEditingGroup(group)
     setGroupFormIcon(group?.icon ?? 'folder')
-    setGroupFormColor(group?.color ?? '#6B7280')
+    setGroupFormColor(parseColor(group?.color ?? '') ?? DEFAULT_GROUP_COLOR)
+    setGroupFormColorValid(true)
     setGroupDialogOpen(true)
   }
 
@@ -256,7 +271,7 @@ export default function CategoriesPage() {
   )
 
   const renderCategoryItem = (cat: Category) => (
-    <div key={cat.id} className={`flex items-center gap-3 px-4 sm:px-5 pl-6 sm:pl-12 py-2.5 border-b border-border last:border-0 hover:bg-muted transition-colors ${cat.is_hidden ? 'opacity-60' : ''}`}>
+    <div key={cat.id} className={`flex items-center gap-3 px-4 sm:px-5 ps-6 sm:ps-12 py-2.5 border-b border-border last:border-0 hover:bg-muted transition-colors ${cat.is_hidden ? 'opacity-60' : ''}`}>
       <CategoryIcon icon={cat.icon} color={cat.color} size="md" />
       <div className="flex-1 min-w-0 flex items-center gap-2">
         <span className="text-sm font-medium text-foreground truncate">{cat.name}</span>
@@ -283,7 +298,7 @@ export default function CategoriesPage() {
         <span className="text-xs text-muted-foreground font-mono">{cat.color}</span>
       </div>
       {canWrite && (
-        <div className="flex items-center gap-1 shrink-0 ml-2">
+        <div className="flex items-center gap-1 shrink-0 ms-2">
           <button
             className="p-1.5 rounded-md text-muted-foreground hover:text-primary hover:bg-primary/5 transition-colors"
             onClick={() => openCatDialog(cat)}
@@ -354,10 +369,23 @@ export default function CategoriesPage() {
           action={
             canWrite ? (
               <div className="flex gap-2">
-                <Button variant="outline" size="sm" className="gap-1.5 h-8" onClick={() => openGroupDialog(null)}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="gap-1.5 h-8"
+                  onClick={() => openGroupDialog(null)}
+                  aria-label={t('groups.add')}
+                  title={t('groups.add')}
+                >
                   <Plus size={13} /> <span className="hidden sm:inline">{t('groups.add')}</span>
                 </Button>
-                <Button size="sm" className="gap-1.5 h-8" onClick={() => openCatDialog(null)}>
+                <Button
+                  size="sm"
+                  className="gap-1.5 h-8"
+                  onClick={() => openCatDialog(null)}
+                  aria-label={t('categories.addCategory')}
+                  title={t('categories.addCategory')}
+                >
                   <Plus size={13} /> <span className="hidden sm:inline">{t('categories.addCategory')}</span>
                 </Button>
               </div>
@@ -371,7 +399,7 @@ export default function CategoriesPage() {
               <div key={group.id} className={group.is_hidden ? 'opacity-60' : ''}>
                 <div className="flex items-center gap-2 px-4 sm:px-5 py-3 border-b border-border bg-muted/40">
                   <button
-                    className="flex items-center gap-2 flex-1 min-w-0 text-left"
+                    className="flex items-center gap-2 flex-1 min-w-0 text-start"
                     onClick={() => toggleCollapse(group.id)}
                   >
                     {isCollapsed ? <ChevronRight size={14} className="text-muted-foreground shrink-0" /> : <ChevronDown size={14} className="text-muted-foreground shrink-0" />}
@@ -435,6 +463,7 @@ export default function CategoriesPage() {
             key={editingCat?.id ?? 'new'}
             onSubmit={(e) => {
               e.preventDefault()
+              if (!formColorValid) return
               const formData = new FormData(e.currentTarget)
               const data = {
                 name: formData.get('name') as string,
@@ -452,7 +481,7 @@ export default function CategoriesPage() {
             }}
             className="flex min-h-0 flex-1 flex-col"
           >
-            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-3">
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pe-3">
               <div className="space-y-2">
                 <Label>{t('groups.name')}</Label>
                 <Input name="name" defaultValue={editingCat?.name ?? ''} required />
@@ -462,6 +491,13 @@ export default function CategoriesPage() {
                 <select
                   name="group_id"
                   defaultValue={editingCat?.group_id ?? ''}
+                  onChange={(e) => {
+                    // An existing category keeps its color; a new one takes
+                    // its group's color until a color is picked by hand.
+                    if (editingCat || formColorPicked) return
+                    const group = groups?.find((g) => g.id === e.target.value)
+                    setFormColor(group?.color ?? DEFAULT_CATEGORY_COLOR)
+                  }}
                   className="w-full border border-border rounded-lg px-3 py-2 text-sm bg-card text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
                 >
                   <option value="">{t('categories.noGroup')}</option>
@@ -474,7 +510,7 @@ export default function CategoriesPage() {
               </div>
               <div className="space-y-2">
                 <Label>{t('groups.color')}</Label>
-                <Input name="color" type="color" value={formColor} onChange={(e) => setFormColor(e.target.value)} required className="h-9 px-2 py-1" />
+                <ColorField name="color" value={formColor} onChange={(c) => { setFormColor(c); setFormColorPicked(true) }} onValidityChange={setFormColorValid} />
               </div>
               <div className="space-y-2">
                 <Label>{t('groups.icon')}</Label>
@@ -512,7 +548,7 @@ export default function CategoriesPage() {
               <Button type="button" variant="outline" onClick={() => { setCatDialogOpen(false); setEditingCat(null) }}>
                 {t('common.cancel')}
               </Button>
-              <Button type="submit">{t('common.save')}</Button>
+              <Button type="submit" disabled={!formColorValid}>{t('common.save')}</Button>
             </DialogFooter>
           </form>
         </DialogContent>
@@ -528,6 +564,7 @@ export default function CategoriesPage() {
             key={editingGroup?.id ?? 'new-group'}
             onSubmit={(e) => {
               e.preventDefault()
+              if (!groupFormColorValid) return
               const formData = new FormData(e.currentTarget)
               const data = {
                 name: formData.get('name') as string,
@@ -553,7 +590,7 @@ export default function CategoriesPage() {
             </div>
             <div className="space-y-2">
               <Label>{t('groups.color')}</Label>
-              <Input name="color" type="color" value={groupFormColor} onChange={(e) => setGroupFormColor(e.target.value)} required className="h-9 px-2 py-1" />
+              <ColorField name="color" value={groupFormColor} onChange={setGroupFormColor} onValidityChange={setGroupFormColorValid} />
             </div>
             <div className="space-y-2">
               <Label>{t('groups.icon')}</Label>
@@ -564,7 +601,7 @@ export default function CategoriesPage() {
               <Button type="button" variant="outline" onClick={() => { setGroupDialogOpen(false); setEditingGroup(null) }}>
                 {t('common.cancel')}
               </Button>
-              <Button type="submit">{t('common.save')}</Button>
+              <Button type="submit" disabled={!groupFormColorValid}>{t('common.save')}</Button>
             </DialogFooter>
           </form>
         </DialogContent>
@@ -651,7 +688,7 @@ export default function CategoriesPage() {
                 })
               }
             >
-              <Trash2 size={14} className="mr-1" />
+              <Trash2 size={14} className="me-1" />
               {t('categories.deleteAndTransfer')}
             </Button>
           </DialogFooter>
