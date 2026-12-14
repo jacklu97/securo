@@ -23,7 +23,7 @@ from app.services.category_service import (
     get_category,
     update_category,
 )
-from app.services.rule_service import _ensure_categories_for_keys
+from app.services.rule_service import ensure_default_categories
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +126,11 @@ async def test_create_default_categories_english(session: AsyncSession, test_use
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "lang", ["es", "it", "pl", "ru", "uk", "nl", "sk", "hu", "cs", "el", "hi", "ja"]
+    "lang",
+    [
+        "es", "it", "pl", "ru", "uk", "nl", "sk", "hu", "cs", "el",
+        "hi", "ja", "he", "zh-CN", "zh-HK",
+    ],
 )
 async def test_create_default_categories_localized(session: AsyncSession, test_user, test_workspace, lang):
     categories = await create_default_categories(session, test_user.id, lang=lang)
@@ -172,6 +176,10 @@ def test_localized_name_falls_back_safely():
     assert localized_name(entry, "xx") == "Housing"
     # No English either: any available translation beats an exception.
     assert localized_name({"names": {"de": "Wohnen"}}, "xx") == "Wohnen"
+    # A stored `preferences.language` of null reaches seeding as None.
+    assert localized_name(entry, None) == "Housing"
+    # Underscore tags resolve to the hyphenated locale.
+    assert localized_name({"names": {"en": "Housing", "zh-HK": "住屋"}}, "zh_HK") == "住屋"
 
 
 def test_aliases_are_matched_but_never_seeded():
@@ -198,7 +206,7 @@ async def test_ensure_categories_reuses_group_under_former_spanish_name(
     session.add(legacy)
     await session.flush()
 
-    created = await _ensure_categories_for_keys(
+    created = await ensure_default_categories(
         session, test_workspace.id, test_user.id, {"housing"}, "es"
     )
 

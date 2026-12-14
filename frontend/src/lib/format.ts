@@ -81,6 +81,8 @@ const CURRENCY_LOCALE: Record<string, string> = {
   TWD: 'zh-TW',
   ZAR: 'en-ZA',
   GEL: 'en-GE',
+  ILS: 'en-IL',
+  TZS: 'en-TZ',
 }
 
 /**
@@ -180,6 +182,8 @@ function compactCurrencyFormatter(currency: string, locale: string): Intl.Number
     style: 'currency',
     currency: currency || 'USD',
     notation: 'compact',
+    // Older engines default the minimum to 1 here and pad "R$20K" to "R$20.0K".
+    minimumFractionDigits: 0,
     maximumFractionDigits: 1,
   }
   try {
@@ -195,6 +199,25 @@ function compactCurrencyFormatter(currency: string, locale: string): Intl.Number
  * Fraction digits are left to Intl so each currency keeps its own precision:
  * pinning two would render JPY as "￥1,000.00" and CLP as "$1.000,00".
  */
+/**
+ * Keep a signed amount reading left to right inside right-to-left text.
+ *
+ * In a Hebrew (RTL) paragraph the bidi algorithm treats a leading "-" or "+"
+ * as neutral and moves it to the far end, so "-₪110.00" renders as
+ * "₪110.00-". Wrapping the amount in a left-to-right isolate (LRI ... PDI)
+ * keeps the sign in front of the number. Left-to-right pages get the string
+ * untouched.
+ */
+export function ltrAmount(text: string): string {
+  if (typeof document === 'undefined' || document.documentElement.dir !== 'rtl') return text
+  return `\u2066${text}\u2069`
+}
+
+/** "→" for left-to-right pages, "←" for right-to-left ones: for arrows inside plain strings. */
+export function forwardArrow(): string {
+  return typeof document !== 'undefined' && document.documentElement.dir === 'rtl' ? '\u2190' : '\u2192'
+}
+
 export function formatCurrency(
   value: number | null | undefined,
   currency = 'USD',
@@ -206,7 +229,28 @@ export function formatCurrency(
   // with a stray minus ("-R$ 0,00"), which covers -0 as well as the sub-cent
   // residue that summed balances and FX conversions leave behind.
   const factor = 10 ** (formatter.resolvedOptions().maximumFractionDigits ?? 2)
-  return formatter.format(Math.round(value * factor) === 0 ? 0 : value)
+  return ltrAmount(formatter.format(Math.round(value * factor) === 0 ? 0 : value))
+}
+
+/**
+ * An asset quantity in the account's language, up to the 8 decimals the
+ * backend keeps: "0,00000001" in pt-BR, "0.00000001" in en. Interpolating the
+ * number raw gave "1e-8" below 0.000001 and always used a dot. No thousands
+ * grouping, so whole and two-decimal quantities read as they did before.
+ */
+export function formatUnits(value: number, locale = 'en-US'): string {
+  return ltrAmount(
+    new Intl.NumberFormat(locale, { maximumFractionDigits: 8, useGrouping: false }).format(value),
+  )
+}
+
+/**
+ * An asset quantity as a number input's value: dot decimal, no exponent.
+ * `String(1e-8)` is "1e-8", which a number input accepts and shows as is.
+ */
+export function unitsInputValue(value: number | null | undefined): string {
+  if (value == null) return ''
+  return new Intl.NumberFormat('en-US', { maximumFractionDigits: 8, useGrouping: false }).format(value)
 }
 
 /**
@@ -224,7 +268,56 @@ export function formatCompactCurrency(
   locale = 'en-US',
 ): string {
   if (value == null) return '\u2014'
-  return compactCurrencyFormatter(currency, locale).format(value)
+  return ltrAmount(compactCurrencyFormatter(currency, locale).format(value))
+}
+
+/**
+ * Format a plain number in compact notation ("950", "12.5K", "9.9B", "10T";
+ * "9,9 bi", "10 tri" in Portuguese), for chart ticks that carry no currency.
+ *
+ * Hand-built suffixes stopped at "M", so ten billion became "10000.0M" and
+ * the axis clipped its leading digits; the locale's own compact forms go up
+ * to trillions in a few characters.
+ *
+ * Pass the axis `step` (see `compactTickStep`) when ticks can sit close
+ * together: one decimal turns 1.00B to 1.04B into five "1B" ticks, so the
+ * precision then follows the step instead ("1.01B", "1.0025B").
+ */
+export function formatCompactNumber(value: number, locale = 'en-US', step?: number): string {
+  const options: Intl.NumberFormatOptions = { notation: 'compact' }
+  if (step && step > 0 && value !== 0 && Number.isFinite(value)) {
+    // Digits from the value's leading one down to the step's, plus one for
+    // steps like 2.5 x 10^n.
+    const digits = Math.floor(Math.log10(Math.abs(value))) - Math.floor(Math.log10(step)) + 2
+    options.maximumSignificantDigits = Math.min(Math.max(digits, 2), 21)
+  } else {
+    options.minimumFractionDigits = 0
+    options.maximumFractionDigits = 1
+  }
+  let formatter: Intl.NumberFormat
+  try {
+    formatter = new Intl.NumberFormat(locale, options)
+  } catch {
+    formatter = new Intl.NumberFormat('en-US', options)
+  }
+  return ltrAmount(formatter.format(value))
+}
+
+/**
+ * The smallest gap between ticks on an axis drawn over `values`, for
+ * `formatCompactNumber`. Recharts' nice ticks are never closer than the
+ * range split into `tickCount - 1` parts. Undefined when there is no range.
+ */
+export function compactTickStep(values: number[], tickCount = 5): number | undefined {
+  let min = Infinity
+  let max = -Infinity
+  for (const v of values) {
+    if (!Number.isFinite(v)) continue
+    if (v < min) min = v
+    if (v > max) max = v
+  }
+  if (!(max > min)) return undefined
+  return (max - min) / (tickCount - 1)
 }
 
 /**
@@ -243,7 +336,7 @@ export function formatSignedAmount(
   const factor = 10 ** (currencyFormatter(currency, locale).resolvedOptions().maximumFractionDigits ?? 2)
   if (Math.round(magnitude * factor) === 0) return formatted
   // Same rule as the backend rule engine: only a debit is negative.
-  return `${type === 'debit' ? '-' : '+'}${formatted}`
+  return ltrAmount(`${type === 'debit' ? '-' : '+'}${formatted}`)
 }
 
 /**
@@ -305,11 +398,13 @@ export function formatAmountInput(
   value: number,
   locale = 'en-US',
   maximumFractionDigits = 2,
+  minimumFractionDigits = 0,
 ): string {
   try {
     return new Intl.NumberFormat(locale, {
       useGrouping: false,
       maximumFractionDigits,
+      minimumFractionDigits,
     }).format(value)
   } catch {
     return value.toFixed(2)
