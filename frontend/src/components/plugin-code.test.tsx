@@ -355,6 +355,47 @@ describe('PluginPlanDialog with code', () => {
   })
 })
 
+describe('PluginPlanDialog with release notes', () => {
+  const notes = (version: string) => ({ version, release: `v${version}`, published_at: null, notes: `Notes of ${version}.` })
+
+  function show(action: 'install' | 'update', plan: Partial<PluginPlan>) {
+    api.plugins.plan.mockResolvedValue({ ...PLAN, action, ...plan })
+    const onClose = vi.fn()
+    renderWithProviders(
+      <WorkspaceContext.Provider value={workspace(true)}>
+        <PluginPlanDialog target={{ id: 'acme/ledger', name: 'Ledger', action }} onClose={onClose} />
+      </WorkspaceContext.Provider>,
+    )
+    return onClose
+  }
+
+  it('opens what an update changes over the preview, and comes back to it', async () => {
+    const onClose = show('update', {
+      whats_new: [notes('1.0.0'), notes('0.9.0')],
+      repository: 'https://github.com/acme/securo-ledger',
+    })
+
+    fireEvent.click(await screen.findByRole('button', { name: "What's new" }))
+    const news = await screen.findByRole('dialog', { name: "What's new" })
+    expect(news).toHaveTextContent('Notes of 0.9.0.')
+    expect(screen.getByRole('link', { name: '0.9.0' })).toHaveAttribute(
+      'href',
+      'https://github.com/acme/securo-ledger/releases/tag/v0.9.0',
+    )
+
+    fireEvent.keyDown(news, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByText('Notes of 0.9.0.')).not.toBeInTheDocument())
+    expect(screen.getByRole('button', { name: "What's new" })).toHaveFocus()
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('says what the release being installed brings', async () => {
+    show('install', { whats_new: [notes('1.0.0')] })
+
+    expect(await screen.findByRole('button', { name: "What's new" })).toBeInTheDocument()
+  })
+})
+
 describe('PluginPlanDialog with themes', () => {
   it('warns whoever uses a theme that leaves the library', async () => {
     auth.user = { theme: 'plugin:acme/ledger:matrix' }
@@ -611,6 +652,23 @@ describe('PluginConnections: files and routines', () => {
     ))
     // Send now shows it ran; Collect still hasn't.
     await waitFor(() => expect(screen.getAllByText(new RegExp(t('plugins.connections.routineNeverRan'))).length).toBe(1))
+  })
+
+  it('says in the reader\'s words that a connection is busy (#2037)', async () => {
+    api.plugins.connections.mockResolvedValue([WITH_ROUTINES])
+    api.plugins.runRoutine.mockRejectedValue(
+      Object.assign(new Error('409'), {
+        isAxiosError: true,
+        response: { status: 409, data: { detail: 'The connection is busy; try again in a moment' } },
+      }),
+    )
+    const { user } = renderWithProviders(
+      <WorkspaceContext.Provider value={workspace(true)}>
+        <PluginConnections plugin={FILES} />
+      </WorkspaceContext.Provider>,
+    )
+    await user.click(await screen.findByRole('button', { name: t('plugins.connections.runRoutineAria', { name: 'Send' }) }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(t('accounts.connectionBusy')))
   })
 
   it('offers to update the keys of a connection whose key was refused', async () => {

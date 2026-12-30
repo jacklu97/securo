@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.app_clock import app_today
 from app.models.asset import Asset
 from app.models.asset_group import AssetGroup
+from app.models.asset_income import AssetIncome
 from app.models.asset_transaction import AssetTransaction
 from app.models.fx_rate import FxRate
 from app.models.import_log import ImportLog
@@ -913,6 +914,7 @@ def _created_holding(quote: Optional[MarketSymbolQuote]) -> Asset:
         valuation_method='market_price',
         last_price=Decimal(str(quote.price)) if quote is not None else None,
         last_price_at=datetime.now(timezone.utc) if quote is not None else None,
+        last_price_on=quote.units_on if quote is not None else None,
         # Only so a message naming the converted price names its currency.
         currency=quote.currency if quote is not None else None,
     )
@@ -1415,6 +1417,7 @@ async def import_orders(
                 ticker_exchange=quote.exchange,
                 last_price=Decimal(str(quote.price)),
                 last_price_at=datetime.now(timezone.utc),
+                last_price_on=quote.units_on,
                 logo_url=quote.logo_url,
                 source='yfinance',
             )
@@ -1521,7 +1524,8 @@ async def undo_import(
     import created from nothing has to go with it — otherwise undoing leaves
     an empty ticker sitting in the wallet. A holding that still has orders
     after the delete is one the user also fed by hand or by an earlier import,
-    so it stays.
+    so it stays; so does one with payouts, which deleting it would take along
+    (the holding lock above keeps a new one from landing in between).
     """
     result = await session.execute(
         select(AssetTransaction).where(AssetTransaction.import_id == log.id)
@@ -1604,8 +1608,15 @@ async def undo_import(
         left = await session.execute(
             select(AssetTransaction.id).where(AssetTransaction.asset_id == asset_id).limit(1)
         )
+        paid = await session.execute(
+            select(AssetIncome.id).where(AssetIncome.asset_id == asset_id).limit(1)
+        )
         # A synced holding is its provider's, whatever this import added to it.
-        if left.scalar_one_or_none() is None and asset.connection_id is None:
+        if (
+            left.scalar_one_or_none() is None
+            and paid.scalar_one_or_none() is None
+            and asset.connection_id is None
+        ):
             await session.delete(asset)
         else:
             await asset_transaction_service.recompute_and_cache(session, asset)

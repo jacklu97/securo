@@ -156,7 +156,8 @@ export interface PasskeyOptionsResponse {
 
 export interface AppSetting {
   key: string
-  value: string
+  /** null: never saved, so the setting's default applies. */
+  value: string | null
 }
 
 export type WorkspaceRole = 'owner' | 'editor' | 'viewer' | 'manager'
@@ -301,6 +302,7 @@ export interface Category {
   is_hidden: boolean
   treat_as_transfer: boolean
   is_ignored: boolean
+  is_income?: boolean
 }
 
 /** Active rules that assign a category, used when retiring one. */
@@ -384,6 +386,7 @@ export type SyncFailureCode =
   | 'reauthorize_at_provider'
   | 'rate_limited'
   | 'provider_error'
+  | 'partial_sync'
 
 export interface SyncFailure {
   code: SyncFailureCode
@@ -395,6 +398,7 @@ export interface ConnectionSettings {
   payee_source?: 'auto' | 'merchant' | 'payment_data' | 'description' | 'none'
   import_pending?: boolean
   sync_assets?: boolean
+  reserves_as_assets?: boolean
 }
 
 // Response of POST /connections/{id}/sync: the connection plus what the run
@@ -433,6 +437,8 @@ export interface Account {
   loan_term_months?: number | null
   loan_first_payment_date?: string | null
   loan_amortization?: LoanAmortization | null
+  // Corrections of an indexed contract, oldest first.
+  loan_readjustments?: LoanReadjustment[] | null
   balance: number
   // Provider balance as reported; reserves are a separate display-only breakdown.
   current_balance: number
@@ -470,6 +476,11 @@ export interface Account {
   open_bill_total?: number | null
   // Same bill in the user's primary currency; null when not converted.
   open_bill_total_primary?: number | null
+  // On a shared credit line, what the line still owes on its cards' open
+  // bills with its payments counted, the same on each of its cards. Null off
+  // a shared line or when a card's bill is unknown.
+  line_open_bill_total?: number | null
+  line_open_bill_total_primary?: number | null
   is_closed: boolean
   closed_at: string | null
   connection_links?: AccountConnectionLink[]
@@ -534,6 +545,9 @@ export interface AccountSummary {
   projected_expenses?: number
   projected_income_primary?: number | null
   projected_expenses_primary?: number | null
+  /** Credit card only: the credit earlier cycles left on the card (#2345). */
+  carried_credit?: number
+  carried_credit_primary?: number | null
   fx_fallback?: boolean
 }
 
@@ -606,6 +620,8 @@ export interface Transaction {
   reimbursement_role?: 'anchor' | 'counterpart' | null
   reimbursement_net?: number | null
   reimbursement_unallocated?: number | null
+  /** Holdings a credit pays out for (#2457). */
+  asset_links?: TransactionAssetLink[] | null
   installment_number: number | null
   total_installments: number | null
   installment_total_amount: number | null
@@ -640,6 +656,13 @@ export interface Transaction {
   // in the filter, so totals built from rows match the report they came from.
   matched_amount?: number | null
   matched_amount_primary?: number | null
+  // Set by a list filtered by `income` or `expense`: what reimbursements take
+  // off the row, or off its matched part, in that total.
+  reimbursed_part?: number | null
+  reimbursed_part_primary?: number | null
+  // Paid back more than in full: the matched part is the excess, which counts
+  // on the other side (a debit in the income list).
+  reimbursement_excess?: boolean
   // Shared-transaction view fields. Set per-request when the viewer
   // is a linked split member but not the owner. Render `viewer_share`
   // as the amount and treat the row as read-only — editing belongs
@@ -658,6 +681,8 @@ export interface Transaction {
   is_read?: boolean
   // Keeps the transaction in the ledger/balance while excluding it from P&L.
   exclude_from_pnl?: boolean
+  // Display only (#2056): left out of the dashboard's list, counted everywhere.
+  hide_from_dashboard?: boolean
   // A marker to come back to the row later, with an optional reminder date
   // (YYYY-MM-DD) and note; only the flagged views read them.
   is_flagged?: boolean
@@ -705,6 +730,7 @@ export interface InstallmentSeriesInput {
   }
   installments: number
   first_installment_status?: 'posted' | 'pending'
+  installments_status?: 'posted' | 'pending'
   frequency?: 'monthly' | 'quarterly' | 'semiannual' | 'weekly' | 'biweekly' | 'yearly'
 }
 
@@ -818,6 +844,8 @@ export interface GroupSettlement {
   currency: string
   date: string
   transaction_id: string | null
+  // The receiver's credit: the one that arrived, or the one the settlement wrote.
+  receiver_transaction_id: string | null
   notes: string | null
   created_at: string
 }
@@ -883,6 +911,8 @@ export interface Payee {
   address: string | null
   website: string | null
   tax_ids: PayeeTaxId[]
+  /** What a fiscal document says of it besides its name and tax ids. Null until filled in. */
+  fiscal_details?: FiscalConfig | null
   created_at: string
   transaction_count: number
 }
@@ -926,9 +956,27 @@ export interface RuleConditionGroup {
 /** An entry of a rule's condition list: a leaf condition or one group. */
 export type RuleConditionNode = RuleCondition | RuleConditionGroup
 
+/** The value of an `add_to_group` action: the choices of the bulk "Add to
+ * group". No `member_splits` means every member of the group. */
+export interface GroupShareAction {
+  group_id: string
+  share_type: 'equal' | 'percent'
+  member_splits: { group_member_id: string; share_pct?: number }[]
+}
+
+/** The value of a `link_to_asset` action: a matching credit becomes income
+ * from the holding. `cash_basis` says whether the credit is the net or the
+ * gross; `withholding_rate`, in percent, works out the tax. */
+export interface AssetLinkAction {
+  asset_id: string
+  income_type: AssetIncomeType
+  cash_basis?: AssetIncomeCashBasis
+  withholding_rate?: number | null
+}
+
 export interface RuleAction {
   op: string
-  value: string
+  value: string | GroupShareAction | AssetLinkAction
 }
 
 export interface Rule {
@@ -1179,7 +1227,7 @@ export interface PluginReportDefinition {
   description?: LocalizedText | null
   /** Computed by the plugin's code, which returns a view; otherwise a query Securo runs. */
   code?: boolean
-  inputs?: ('transactions' | 'accounts' | 'categories' | 'goals')[]
+  inputs?: ('transactions' | 'accounts' | 'categories' | 'goals' | 'assets' | 'asset_transactions')[]
   measure: 'expenses' | 'income' | 'net'
   group_by?: 'category' | 'category_group' | 'payee' | 'account' | 'month' | null
   chart: 'bar' | 'line' | 'area' | 'pie' | 'table'
@@ -1302,6 +1350,26 @@ export interface PluginContents {
   themes?: PluginTheme[]
   reports?: PluginReportDefinition[]
   widgets?: PluginWidgetDefinition[]
+  /** Notifications its integrations can raise (ADR 0098). */
+  notifications?: PluginNotificationDefinition[]
+}
+
+export interface PluginNotificationDefinition {
+  key: string
+  name: LocalizedText
+  description: LocalizedText | null
+  /** `event`: told once. `condition`: stays while the plugin keeps saying it. */
+  mode: 'event' | 'condition'
+}
+
+/** What one release of a plugin changed, in its author's words. */
+export interface PluginReleaseNotes {
+  version: string
+  /** The release's tag on GitHub. */
+  release: string
+  published_at: string | null
+  /** Markdown; empty when the author wrote none. */
+  notes: string
 }
 
 /** One plugin opened from the catalog. */
@@ -1311,6 +1379,10 @@ export interface PluginDetail {
   readme: string | null
   /** Null when this Securo can't read what the plugin contains. */
   contents: PluginContents | null
+  /** Every release the catalog has notes of, newest first. */
+  releases: PluginReleaseNotes[]
+  /** The versions among them that an update would bring. */
+  whats_new: string[]
 }
 
 export interface PluginItem {
@@ -1341,6 +1413,10 @@ export interface PluginPlan {
   code?: PluginCodeConsent | null
   /** Themes it adds to the library and takes out of it (members using one go back to Securo's own). */
   themes?: { added: { key: string; name: LocalizedText }[]; removed: { key: string; name: LocalizedText }[] } | null
+  /** The releases it brings, newest first; on an install, only the one installed. */
+  whats_new?: PluginReleaseNotes[]
+  /** The plugin's GitHub repository, which its id doesn't have to match; set in the preview of an install or update. */
+  repository?: string | null
 }
 
 export interface RuleExportPayload {
@@ -1371,11 +1447,32 @@ export interface RulePreviewItem {
   new_category_id: string | null
   new_category_name: string | null
   will_change: boolean
+  /** An "Add to group" action would share it with the group. */
+  will_share?: boolean
+  /** A "Link to holding" action would link it: the holding and the payout's
+   * figures in its currency (null figures when no rate is stored yet). */
+  link?: RulePreviewLink | null
+  /** Why a "Link to holding" action would leave this credit unlinked. */
+  link_skip?: RulePreviewLinkSkip | null
+}
+
+export type RulePreviewLinkSkip =
+  | 'already_linked'
+  | 'pending'
+  | 'not_eligible'
+  | 'holding_not_found'
+
+export interface RulePreviewLink extends TransactionAssetLink {
+  currency: string
+  gross: number | null
+  tax_withheld: number | null
 }
 
 export interface RulePreviewResponse {
   matched: number
   will_change: number
+  will_share?: number
+  will_link?: number
   /** False when the draft's flags mean saving it changes nothing right now —
    * an inactive rule, or one not being applied to existing transactions. */
   will_apply: boolean
@@ -1598,7 +1695,16 @@ export interface RecurringTransaction {
   amount: number
   currency: string
   type: 'debit' | 'credit'
-  frequency: 'monthly' | 'quarterly' | 'semiannual' | 'weekly' | 'biweekly' | 'yearly'
+  frequency:
+    | 'weekly'
+    | 'biweekly'
+    | 'fourweekly'
+    | 'monthly'
+    | 'quarterly'
+    | 'semiannual'
+    | 'yearly'
+    | 'biennial'
+    | 'triennial'
   weekend_adjustment: 'none' | 'previous_friday' | 'next_monday'
   day_of_month: number | null
   business_day: number | null
@@ -1607,6 +1713,10 @@ export interface RecurringTransaction {
   holiday_calendar: string | null
   grace_days: number
   match_keywords: string | null
+  /** Optional counterparty required for automatic matching. */
+  payee_id: string | null
+  /** Use the last matched payment as the next projected amount. */
+  follow_last_amount: boolean
   amount_tolerance_percent: number
   start_date: string
   end_date: string | null
@@ -1681,6 +1791,8 @@ export interface ProjectedTransaction {
   category_icon: string | null
   category_color: string | null
   category_treat_as_transfer: boolean
+  /** The total the occurrence counts in (#1177). */
+  pnl_direction?: 'income' | 'expense'
   /** Split recurring template: the parts, in the occurrence's currency. */
   has_category_lines?: boolean
   category_lines?: {
@@ -1690,6 +1802,7 @@ export interface ProjectedTransaction {
     category_color: string | null
     amount: number
     treat_as_transfer: boolean
+    pnl_direction?: 'income' | 'expense'
   }[]
 }
 
@@ -1887,6 +2000,8 @@ export interface Asset {
   id: string
   user_id: string
   name: string
+  /** A user-defined label; provider syncs keep refreshing `name`. */
+  display_name?: string | null
   type: string
   currency: string
   units: number | null
@@ -1910,6 +2025,8 @@ export interface Asset {
   value_count: number
   source: string
   connection_id: string | null
+  // The provider's key; a reserve synced as an asset starts with "reserved:" (ADR 0093).
+  external_id?: string | null
   isin: string | null
   maturity_date: string | null
   group_id: string | null
@@ -1921,6 +2038,11 @@ export interface Asset {
   // Date the sync provider says current_value refers to (YYYY-MM-DD), when it
   // reports one. A stale date is the sign that a position stopped updating.
   provider_value_date: string | null
+  // The provider reports this open holding as withdrawn with no record of a
+  // sale: it is held at its last known value until the user confirms the sale.
+  unconfirmed_withdrawal?: boolean
+  // A synced holding whose sale date the user entered, so they can undo it.
+  sale_can_be_undone?: boolean
   // Ledger-derived (issue #235): weighted-average cost per unit (preço médio),
   // cost basis of held units, cumulative realized gain, and whether the holding
   // is driven by the transactions ledger.
@@ -1933,6 +2055,10 @@ export interface Asset {
   average_sell_price?: number | null
   sold_cost?: number | null
   sale_proceeds?: number | null
+  /** Everything the holding paid out that its return counts, before tax, in its own currency. */
+  payout_total?: number | null
+  /** Income of the last twelve months over what the units held cost, as a percentage. */
+  yield_on_cost?: number | null
 }
 
 /** One order read from a broker CSV, before it reaches a holding. */
@@ -2011,6 +2137,172 @@ export interface AssetTransaction {
   logo_url: string | null
 }
 
+/** A split the server thinks a holding had, from a price that fell or rose
+ * by a whole ratio (a 100-for-1 split is old_units 1, new_units 100). It is
+ * only applied once the user confirms it. */
+export interface AssetSplitSuggestion {
+  id: string
+  asset_id: string
+  date: string
+  old_units: number
+  new_units: number
+  /** 'listed': the market source lists the split. 'estimated': inferred from the price change. */
+  source: 'listed' | 'estimated'
+  price_before: number
+  price_after: number
+  units_before: number | null
+  units_after: number | null
+  average_price_before: number | null
+  average_price_after: number | null
+}
+
+export type AssetIncomeType =
+  | 'dividend'
+  | 'interest_on_equity'
+  | 'interest'
+  | 'distribution'
+  | 'return_of_capital'
+  | 'other'
+
+/** What a linked credit holds: the payout after tax withheld at source
+ * ('net'), or before it, with the tax posted as its own debit ('gross'). */
+export type AssetIncomeCashBasis = 'net' | 'gross'
+
+/** A payout a holding made (#2457). Money fields are decimal strings. */
+export interface AssetIncome {
+  id: string
+  asset_id: string
+  income_type: AssetIncomeType
+  amount: string
+  tax_withheld: string
+  net_amount: string
+  currency: string
+  /** The payment date; a linked payout reads it from its credit. */
+  date: string
+  ex_date: string | null
+  notes: string | null
+  cash_transaction_id: string | null
+  cash_amount: string | null
+  cash_currency: string | null
+  cash_description: string | null
+  cash_basis: AssetIncomeCashBasis
+  /** Paid out already: a linked payout once its credit is posted, not
+   * ignored and not in the future; an entered one once its date has come. */
+  is_received: boolean
+}
+
+/** A holding's payouts and what it has received, in the holding's currency. */
+export interface AssetIncomeList {
+  asset_id: string
+  currency: string
+  /** Received payouts in `currency` only, return of capital left out; null when none. */
+  received_gross: string | null
+  received_net: string | null
+  items: AssetIncome[]
+}
+
+/** Received income, in one currency. */
+export interface AssetIncomeFigures {
+  gross: string
+  tax_withheld: string
+  net: string
+}
+
+/** Income the holdings paid, by payment date, in the user's currency:
+ * received payouts only, return of capital left out. */
+export interface AssetIncomeSummary extends AssetIncomeFigures {
+  currency: string
+  /** Every month of the period (its first day), with its net split two ways;
+   * past 50 years, only the months with income. */
+  months: (AssetIncomeFigures & {
+    month: string
+    by_type: Partial<Record<AssetIncomeType, string>>
+    by_holding: Record<string, string>
+  })[]
+  by_type: (AssetIncomeFigures & { income_type: AssetIncomeType })[]
+  by_holding: (AssetIncomeFigures & {
+    asset_id: string
+    asset_name: string
+    ticker: string | null
+    asset_type: string
+    isin: string | null
+    is_sold: boolean
+    /** The same income in the currencies it was recorded in. */
+    recorded: { currency: string; gross: string; net: string }[]
+  })[]
+  /** Currencies with no exchange rate, left out of every figure. */
+  unconverted_currencies: string[]
+}
+
+export interface AssetIncomeInput {
+  income_type: AssetIncomeType
+  amount: string
+  tax_withheld: string
+  date: string
+  ex_date: string | null
+  notes?: string | null
+  /** The currency the figures were typed in; a new payout is refused when
+   * the holding is now in another. */
+  currency?: string
+}
+
+export interface AssetIncomeLinkInput {
+  asset_id: string
+  income_type: AssetIncomeType
+  cash_amount?: string | null
+  tax_withheld: string
+  ex_date: string | null
+  cash_basis: AssetIncomeCashBasis
+  /** The part in the payout's currency, as the broker states it; only for a
+   * credit in another currency. Omitted, the server converts at the credit
+   * date's rate. */
+  converted_part?: string | null
+  /** The currency the tax and the stated amount were typed in; the server
+   * refuses the save when the payout would be recorded in another. */
+  currency?: string
+}
+
+export interface AssetIncomeLink {
+  income_id: string
+  asset_id: string
+  asset_name: string
+  ticker: string | null
+  asset_type: string
+  isin: string | null
+  is_archived: boolean
+  /** The payout's recorded currency. */
+  currency: string
+  income_type: AssetIncomeType
+  cash_amount: string
+  cash_basis: AssetIncomeCashBasis
+  /** The part in the payout's currency: the net for basis net, the gross for basis gross. */
+  converted_part: string
+  amount: string
+  tax_withheld: string
+  net_amount: string
+  ex_date: string | null
+}
+
+export interface TransactionAssetLinks {
+  transaction_id: string
+  currency: string
+  amount: string
+  unallocated: string
+  links: AssetIncomeLink[]
+  /** Sent back with a save: one made from a form opened on another version
+   * is refused (409). */
+  version: string
+}
+
+export interface TransactionAssetLink {
+  asset_id: string
+  asset_name: string
+  ticker: string | null
+  asset_type: string
+  isin: string | null
+  income_type: AssetIncomeType
+}
+
 export interface MarketSymbolMatch {
   symbol: string
   name: string | null
@@ -2057,7 +2349,7 @@ export interface CustomBenchmarkInput {
   components: CustomBenchmarkComponentInput[]
 }
 
-export type PortfolioPerformancePeriod = '3m' | '6m' | 'ytd' | '1y' | '3y' | '5y'
+export type PortfolioPerformancePeriod = '3m' | '6m' | 'ytd' | '1y' | '3y' | '5y' | 'max'
 
 /** Time-weighted (how the holdings did) or money-weighted (how your money did). */
 export type PerformanceMethod = 'twr' | 'mwr'
@@ -2091,6 +2383,20 @@ export interface PortfolioRisk {
   sharpe: number | null
   sortino: number | null
   calmar: number | null
+}
+
+export interface HoldingPerformance {
+  asset_id: string
+  name: string
+  ticker: string | null
+  currency: string
+  start_date: string
+  end_date: string
+  coverage_reason: 'period_start' | 'since_added' | 'valuation_history'
+  period_return_pct: number | null
+  contribution_pct: number | null
+  weight_start_pct: number | null
+  weight_end_pct: number | null
 }
 
 export interface BenchmarkPerformance {
@@ -2136,8 +2442,11 @@ export interface PortfolioPerformance {
   excess_return: number | null
   benchmarks: BenchmarkPerformance[]
   points: PortfolioPerformancePoint[]
+  holdings?: HoldingPerformance[]
   money_weighted?: MoneyWeightedSeries | null
   risk?: PortfolioRisk | null
+  /** Payouts in these currencies are left out: no exchange rate converts them. */
+  unconverted_payout_currencies?: string[]
 }
 
 export interface AssetPriceRefreshResult {
@@ -2171,6 +2480,35 @@ export interface AssetGroup {
   asset_count: number
   current_value: number
   current_value_primary: number
+}
+
+/** A holding with days before its first value that can be filled in (ADR 0080). */
+export interface HoldingGap {
+  asset_id: string
+  name: string
+  currency: string
+  start: string
+  end: string
+  /** What to search for: the holding's ticker, its provider's code, or its name. */
+  query: string
+  /** The holding's own market symbol, used without a search. */
+  symbol: string | null
+  has_filled_values: boolean
+}
+
+export interface PriceHistoryGaps {
+  gaps: HoldingGap[]
+  /** Holdings with filled-in values, gap or not. */
+  filled_asset_ids: string[]
+}
+
+export type PriceHistoryFillStatus = 'filled' | 'no_gap' | 'no_data' | 'currency_mismatch' | 'mismatch' | 'split_missing' | 'adjusted_units' | 'trades_disagree'
+
+export interface PriceHistoryFillResult {
+  status: PriceHistoryFillStatus
+  filled: number
+  /** With trades_disagree: nothing before this day can be filled in. */
+  checked_from?: string | null
 }
 
 export interface AssetValue {
@@ -2267,6 +2605,8 @@ export interface ReportSummary {
   change_amount: number
   change_percent: number | null
   breakdowns: ReportBreakdown[]
+  // Net worth only: some amount had no exchange rate and was counted 1:1.
+  fx_fallback?: boolean
 }
 
 export interface ReportDataPoint {
@@ -2275,6 +2615,12 @@ export interface ReportDataPoint {
   breakdowns: Record<string, number>
   change: number | null
   composition?: ReportCompositionItem[]
+}
+
+export interface CashFlowTimingChange {
+  from_date: string
+  to_date: string
+  amount: string
 }
 
 export interface ReportMeta {
@@ -2288,6 +2634,7 @@ export interface ReportMeta {
   runway_date?: string | null
   lowest_balance?: number | null
   lowest_balance_date?: string | null
+  scenario?: { runway_date: string | null; lowest_balance: string; lowest_balance_date: string } | null
   held_installments?: number | null
 }
 
@@ -2385,6 +2732,8 @@ export interface InvoiceLine {
   product_id: string | null
   price_id: string | null
   fiscal_refs: Record<string, string> | null
+  /** The fiscal document it generates, "none", or null for as the product says. */
+  fiscal_document_type: string | null
   description: string
   quantity: string
   unit: string | null
@@ -2409,6 +2758,7 @@ export interface InvoiceLineInput {
   /** Fiscal references for the line. Filled from the product by the
    *  server when omitted. */
   fiscal_refs?: Record<string, string> | null
+  fiscal_document_type?: string | null
 }
 
 // ---------------------------------------------------------------------------
@@ -2457,6 +2807,8 @@ export interface Product {
   /** Fiscal references keyed as the jurisdiction suggests (`ncm`,
    *  `service_code`, `hs_code`...); any key is accepted. */
   fiscal_refs: Record<string, string> | null
+  /** The fiscal document it generates, "none", or null for the workspace's default. */
+  fiscal_document_type: string | null
   prices: ProductPrice[]
   created_at: string
   /** Derived by the server: how many invoices name this product. */
@@ -2479,6 +2831,8 @@ export interface InvoiceInstallment {
   amount: string
   /** Derived: how much of it the settled money covers, first-to-last. */
   settled: string
+  /** The part of `settled` that is tax the fiscal document withholds. */
+  withheld: string
   state: InstallmentState
 }
 
@@ -2569,9 +2923,13 @@ export interface Invoice {
   amount_deducted: string
   balance: string
   days_overdue: number
+  /** In a list, where the workspace issues them. Null where it can't have one. */
+  fiscal_status?: InvoiceFiscalStatus | null
   /** The next date money is late after; null once nothing is owed. */
   next_due_date: string | null
   notes: string | null
+  /** The fiscal document of the whole invoice, "none", or null for as its lines say. */
+  fiscal_document_type: string | null
   internal_notes: string | null
   custom_fields: Record<string, string> | null
   /** Frozen at issuance: issuer, counterparty and labels as they were.
@@ -2821,6 +3179,218 @@ export interface IssuerProfile {
   tax_ids: IssuerTaxId[]
 }
 
+export type FiscalEnvironment = 'test' | 'production'
+
+export type FiscalFieldKind =
+  | 'text'
+  | 'percentage'
+  | 'select'
+  | 'boolean'
+  | 'lookup'
+  | 'certificate'
+  | 'secret'
+
+/** One thing an issuer asks a workspace for before it can issue. */
+export interface FiscalConfigField {
+  key: string
+  /** A translation key, or plain text from an issuer that brings its own. */
+  label: string
+  kind: FiscalFieldKind
+  required: boolean
+  choices: string[]
+}
+
+export interface FiscalIssuer {
+  key: string
+  name: string
+  jurisdiction: string
+  document_type: string
+  /** What people call that document. */
+  document_name: string
+  /** What it documents the sale of. */
+  kinds: ProductKind[]
+  environments: FiscalEnvironment[]
+  config_fields: FiscalConfigField[]
+  can_cancel: boolean
+  can_replace: boolean
+  can_check: boolean
+  /** Settings that say what was sold, kept on each product too. */
+  item_codes: string[]
+}
+
+export type FiscalConfig = Record<string, string | boolean>
+
+/** What a saved certificate is recognized by. The thing itself never comes back. */
+export interface FiscalCredential {
+  key: string
+  holder: string | null
+  tax_id: string | null
+  valid_until: string | null
+}
+
+export interface FiscalIssuerSetup {
+  issuer: string
+  is_active: boolean
+  /** Each invoice asks for its document as it is issued. */
+  automatic: boolean
+  environment: FiscalEnvironment
+  config: FiscalConfig
+  credentials: FiscalCredential[]
+  /** Required fields with nothing saved. */
+  missing: string[]
+}
+
+/** Whether this workspace issues fiscal documents, and what each sale generates
+ *  when the product doesn't say: a document type, or "none". */
+export interface FiscalChoices {
+  enabled: boolean
+  service_document: string
+  product_document: string
+}
+
+/** What an invoice generates. */
+/** What is known of a client for a document, and what is still missing. */
+export interface FiscalClientCheck {
+  missing: FiscalProblem[]
+  details: FiscalConfig
+}
+
+export interface FiscalNeed {
+  /** Said for the whole invoice. Null is as its lines say. */
+  chosen: string | null
+  /** Null for nothing, or when it is mixed. */
+  document_type: string | null
+  /** Its lines go in different documents, so none is issued for the total. */
+  mixed: boolean
+  can_change: boolean
+  /** Being issued by itself, or what stopped it. */
+  automatic: {
+    status: 'queued' | 'blocked'
+    environment: FiscalEnvironment
+    code: string | null
+    missing: FiscalProblem[]
+  } | null
+}
+
+export interface FiscalOption {
+  value: string
+  label: string
+  /** Other settings this choice decides. Empty text clears one. */
+  sets: Record<string, string>
+  /** Of those, the ones filled with the usual answer while there are others. */
+  review: string[]
+}
+
+export interface FiscalProblem {
+  field: string
+  message: string
+}
+
+export interface FiscalCheck {
+  environment: FiscalEnvironment
+  problems: FiscalProblem[]
+}
+
+export interface FiscalTaxId {
+  kind: string
+  value: string
+}
+
+/** What to issue from an invoice. Answers left out are as they were last time;
+ *  given, they replace all of them. */
+export interface FiscalIssuePayload {
+  invoice_id: string
+  details?: FiscalConfig
+  customer?: FiscalConfig
+  customer_name?: string
+  /** An empty value removes that one. */
+  customer_tax_ids?: FiscalTaxId[]
+}
+
+export interface FiscalPreview {
+  issuer: string
+  environment: FiscalEnvironment
+  customer_name: string | null
+  customer_tax_ids: FiscalTaxId[]
+  /** As the client has it, in one text. */
+  customer_address: string | null
+  /** There is a client for the corrections to be saved on. */
+  customer_saved: boolean
+  currency: string
+  subtotal: string
+  discount: string
+  total: string
+  details: FiscalConfig
+  customer: FiscalConfig
+  /** What goes in the document where `details` says nothing. */
+  applied: Record<string, string>
+  /** Where a code given now stays, or null for in this document alone. */
+  codes_kept_in: 'product' | 'settings' | null
+  /** What the client keeps back. A null amount is the issuer's to work out. */
+  withheld: { tax: string; amount: string | null }[]
+  /** Empty when it can be issued. */
+  missing: FiscalProblem[]
+}
+
+export type FiscalDocumentStatus =
+  | 'pending'
+  | 'processing'
+  | 'unknown'
+  | 'issued'
+  | 'refused'
+  | 'cancelled'
+
+export interface FiscalDocument {
+  id: string
+  invoice_id: string | null
+  issuer: string
+  document_type: string
+  /** What people call it. Null once its issuer is gone. */
+  document_name: string | null
+  environment: FiscalEnvironment
+  status: FiscalDocumentStatus
+  series: string
+  number: number
+  /** What the tax authorities know it by: the access key. */
+  external_id: string | null
+  document_number: string | null
+  verification_url: string | null
+  /** In the issuer's own codes and words. */
+  refusals: { code: string; message: string }[]
+  /** Attachments of the invoice, downloaded as any other. */
+  files: { id: string; format: string; filename: string }[]
+  customer_name: string | null
+  currency: string | null
+  total: string | null
+  /** The day the service was delivered, which the month's taxes go by. */
+  competence_date: string | null
+  created_at: string
+  requested_at: string
+  issued_at: string | null
+  cancelled_at: string | null
+  /** Its issuer cancels documents at all. */
+  can_cancel: boolean
+  /** Asked to be cancelled, with the answer still to come. Until then it stands. */
+  cancel_requested_at: string | null
+  cancel_reason: string | null
+  /** Why it wasn't cancelled, the last time it was asked for. */
+  cancel_refusals: { code: string; message: string }[]
+}
+
+/** How an invoice's fiscal document stands. `missing`: it could have one. */
+export type InvoiceFiscalStatus = FiscalDocumentStatus | 'missing'
+
+export type FiscalDocumentGroup = 'refused' | 'waiting' | 'issued' | 'cancelled'
+
+export interface FiscalDocumentFacets {
+  /** Where the workspace issues now. */
+  environment: FiscalEnvironment
+  /** Those with any document. */
+  environments: FiscalEnvironment[]
+  /** `refused` is only what is still to be put right. */
+  counts: Record<'all' | FiscalDocumentGroup, number>
+}
+
 export interface InvoiceShareLink {
   token: string
   /** A path, not a URL: only the browser reliably knows the public origin. */
@@ -2837,6 +3407,8 @@ export interface InvoiceFacets {
     overdue: number
     paid: number
     draft: number
+    /** Without a fiscal document. Null where none is issued. */
+    no_document?: number | null
   }
 }
 
@@ -3079,6 +3651,12 @@ export type LoanKind = 'mortgage' | 'auto' | 'personal' | 'student' | 'other'
 export type LoanRatePeriod = 'monthly' | 'yearly_effective' | 'yearly_nominal'
 export type LoanAmortization = 'price' | 'sac'
 
+/** A correction of an indexed contract: from `date` on, balance and payment move by `percent`. */
+export interface LoanReadjustment {
+  date: string
+  percent: number
+}
+
 export interface LoanInstallment {
   number: number
   due_date: string
@@ -3086,6 +3664,8 @@ export interface LoanInstallment {
   interest: number
   principal: number
   balance: number
+  /** The combined percent of the readjustments applied from this installment on. */
+  readjusted_by?: number | null
 }
 
 /** The lender's balance on a date, sent to bring a loan's ledger in line. */
@@ -3100,6 +3680,20 @@ export interface LoanBalanceUpdate {
 export interface LoanBalanceAdjustment {
   adjustment: number
   current_debt: number
+  transaction_id: string | null
+}
+
+/** A manual account's real balance today; on a card, the amount owed. */
+export interface AccountBalanceUpdate {
+  balance: number
+  description: string
+  exclude_from_pnl?: boolean
+}
+
+/** What the backend recorded: the signed change of the balance, 0 when it already matched. */
+export interface AccountBalanceAdjustment {
+  adjustment: number
+  current_balance: number
   transaction_id: string | null
 }
 
@@ -3121,7 +3715,15 @@ export interface LoanSchedule {
   payoff_date: string | null
   projected_payoff_date: string | null
   paid_off: boolean
+  /** The next installment split on the real balance, when it differs from the contract's. */
+  projected_next_payment?: LoanInstallment | null
+  /** Payments left at the current pace, from the real balance. */
+  projected_remaining_payments?: number | null
+  /** The interest left in those payments, with the readjustments recorded so far. */
+  projected_remaining_interest?: number | null
   installments: LoanInstallment[]
+  /** Those payments one by one, from the real balance to zero. */
+  projected_installments?: LoanInstallment[]
 }
 
 /**
@@ -3180,6 +3782,9 @@ export type AppNotificationKind =
   | 'agent_routine'
   | 'recurring_detected'
 
+/** A notification a plugin declares, as `plugin:<plugin id>:<key>` (ADR 0098). */
+export type PluginNotificationKind = `plugin:${string}`
+
 export type QuotaCounter =
   | 'max_personal_workspaces'
   | 'max_business_workspaces'
@@ -3194,9 +3799,14 @@ export interface QuotaCounterExcess {
 }
 
 export interface NotificationPreference {
-  kind: AppNotificationKind
+  kind: AppNotificationKind | PluginNotificationKind
   /** Each channel that reaches the person: `in_app`, and any other set up. */
   channels: Record<string, boolean>
+  /** For a plugin's own kind: the plugin that declares it, and its words for it per language. */
+  plugin_id?: string | null
+  plugin?: LocalizedText | null
+  name?: LocalizedText | null
+  description?: LocalizedText | null
 }
 
 /** A notification of the current workspace: facts, the text is the client's. */
@@ -3212,7 +3822,7 @@ export type AppNotification = {
         name: string
         connection_id: string
         plugin_id?: string
-        code: 'consent_expired' | 'psu_present_required' | 'reauthorize_at_provider' | 'provider_error' | 'rate_limited'
+        code: SyncFailureCode
       }
     }
   | { kind: 'recurring_failed'; data: { recurring_id: string; name: string; date: string } }
@@ -3266,10 +3876,80 @@ export type AppNotification = {
       kind: 'recurring_detected'
       data: { count: number; recurring_ids: string[]; trigger: 'sync' | 'first_sync' | 'import'; assistant: boolean }
     }
+  | PluginNotification
 )
+
+/** What a plugin said, in its own words per language (ADR 0098), and what Securo knows of where it leads. */
+export interface PluginNotification {
+  kind: PluginNotificationKind
+  data: {
+    plugin_id: string
+    plugin: LocalizedText
+    connection_id: string
+    connection: string
+    text: LocalizedText
+    /** An account the connection synced. */
+    account_id?: string
+    /** A transaction the connection synced. */
+    transaction_id?: string
+  }
+}
 
 export interface AppNotificationList {
   items: AppNotification[]
   total: number
   unread_count: number
+}
+
+/** A line of the month sheet widget. */
+export interface MonthSheetRow {
+  kind: 'income' | 'fixed' | 'card' | 'variable'
+  transaction_id: string | null
+  recurring_id: string | null
+  account_id: string | null
+  description: string
+  detail: string | null
+  date: string
+  amount: string
+  settled_amount: string
+  /** The part of a card bill's `settled_amount` that did not leave the chosen
+   * accounts in this month. */
+  paid_outside_month: string
+  remaining: string
+  status: 'settled' | 'partial' | 'waiting' | 'planned' | 'open'
+  can_settle: boolean
+  /** The currency the amounts are in when no rate brings them to the sheet's;
+   * the row is then out of every total. */
+  unconverted_currency?: string | null
+}
+
+export interface MonthSheetSection {
+  rows: MonthSheetRow[]
+  total: string
+}
+
+export interface MonthSheetOutside {
+  name: string | null
+  category: string | null
+  date: string | null
+  amount: string
+}
+
+export interface MonthSheet {
+  month: string
+  today: string
+  currency: string
+  income: MonthSheetSection
+  fixed: MonthSheetSection
+  cards: MonthSheetSection
+  variable: MonthSheetSection
+  opening_balance: string | null
+  result: string
+  outside: string
+  outside_items: MonthSheetOutside[]
+  /** Still to happen, and neither income nor spending: a loan payment. */
+  outside_ahead: MonthSheetOutside[]
+  days: { date: string; balance: string }[]
+  balance: string | null
+  expected_balance: string | null
 }

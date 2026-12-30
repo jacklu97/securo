@@ -1,14 +1,14 @@
-import { useState, useMemo, useEffect, useRef } from 'react'
+import { useState, useMemo, useEffect, useEffectEvent, useRef } from 'react'
 import { useRegisterPageChatContext } from '@/lib/page-chat-context'
 import { getAccountName } from '@/lib/account-utils'
 import { AccountIcon } from '@/components/account-icon'
 import { currentMonth, monthRange, monthFromRange } from '@/lib/month-utils'
 import { loadRange, saveRange } from '@/lib/remembered-range'
-import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { PaybackBadge } from '@/components/payback-badge'
 import { useDisplayLocale, useDateLocale } from '@/hooks/use-display-locale'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useMutation, useMutationState, useQueryClient } from '@tanstack/react-query'
 import { transactions, categories as categoriesApi, categoryGroups as categoryGroupsApi, accounts as accountsApi, recurring, payees as payeesApi, admin, groups as groupsApi, rules as rulesApi, reconciliation as reconciliationApi } from '@/lib/api'
 import { invalidateFinancialQueries } from '@/lib/invalidate-queries'
 import { toast } from 'sonner'
@@ -48,7 +48,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Skeleton } from '@/components/ui/skeleton'
-import { AlertTriangle, ArrowLeftRight, ArrowUp, ArrowDown, Check, CheckCheck, CircleDashed, Clock, HelpCircle, Info, Paperclip, Repeat, TagIcon, Trash2, Users, X, EyeClosed, ChartNoAxesColumn, Flag, SlidersHorizontal, Receipt, Undo2 } from 'lucide-react'
+import { AlertTriangle, ArrowLeftRight, ArrowUp, ArrowDown, Check, CheckCheck, CircleDashed, Clock, Coins, HelpCircle, Info, Paperclip, Repeat, TagIcon, Trash2, Users, X, EyeClosed, ChartNoAxesColumn, Flag, SlidersHorizontal, Receipt, Undo2 } from 'lucide-react'
 import type { Transaction, Rule, InstallmentSeriesInput, TransactionApplyScope, TransactionEditPayload, ReconciliationSuggestion, ReimbursementFilter } from '@/types'
 import { RuleDialog, type RuleDialogInitialData } from '@/components/rule-dialog'
 import { TransactionFlagMarker } from '@/components/transaction-flag-marker'
@@ -64,6 +64,7 @@ import { extractApiError } from '@/lib/api-errors'
 import { refreshTransactionsView } from '@/lib/transactions-refresh'
 import { TransactionsColumnPicker } from '@/components/transactions-column-picker'
 import { TransactionsPageActions } from '@/components/transactions-page-actions'
+import { Hint } from '@/components/ui/tooltip'
 import { MobileBulkSelectionActions } from '@/components/mobile-bulk-selection-actions'
 import { type ColumnDef, type ColumnId, useTransactionsGridState } from '@/components/transactions-grid-columns'
 import { TransferDialog } from '@/components/transfer-dialog'
@@ -75,7 +76,10 @@ import { cn } from '@/lib/utils'
 import { LinkTransferDialog } from '@/components/link-transfer-dialog'
 import { ReimbursementDialog, type ReimbursementDialogMode } from '@/components/reimbursement-dialog'
 import { ReimbursementAmountNote, ReimbursementBadge } from '@/components/reimbursement-display'
+import { AssetIncomeLinkDialog, AssetLinkChip } from '@/components/asset-income'
+import { canLinkAsPayout, isUnlinkedPayout } from '@/lib/asset-payout'
 import { isFullyAllocatedReimbursement, parseReimbursementFilter } from '@/lib/reimbursements'
+import { BulkAssetLinkDialog } from '@/components/bulk-asset-link-dialog'
 import { BulkAddToGroupDialog, type BulkAddToGroupSubmission } from '@/components/bulk-add-to-group-dialog'
 import { TransactionsFilterBar } from '@/components/transactions-filter-bar'
 import { TransactionCalendarView } from '@/components/transaction-calendar-view'
@@ -110,6 +114,7 @@ function parseHashtags(notes: string | null): string[] {
 }
 
 const HIDE_IGNORED_STORAGE_KEY = 'securo.transactions.hideIgnored'
+const MARK_READ_KEY = ['transactions', 'markRead']
 
 export default function TransactionsPage() {
   const { t, i18n } = useTranslation()
@@ -129,6 +134,7 @@ export default function TransactionsPage() {
   const rulesOn = hasModule('rules')
   // Same for "Make recurring", which saves through the recurring routes.
   const recurringOn = hasModule('recurring')
+  const assetsOn = hasModule('assets')
   const userCurrency = user?.preferences?.currency_display ?? 'USD'
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
@@ -197,6 +203,7 @@ export default function TransactionsPage() {
   const [searchQuery, setSearchQuery] = useState(() => searchParams.get('q') ?? '')
   const [dialogOpen, setDialogOpen] = useState(false)
   const [editingTx, setEditingTx] = useState<Transaction | null>(null)
+  const editorReturnFocus = useRef<HTMLButtonElement | null>(null)
   const [pendingTransferCategoryUpdate, setPendingTransferCategoryUpdate] =
     useState<PendingTransferCategoryUpdate | null>(null)
   const [viewMode, setViewMode] = useState<'list' | 'calendar'>(() => (
@@ -283,6 +290,7 @@ export default function TransactionsPage() {
   const [receiptDialogOpen, setReceiptDialogOpen] = useState(false)
   const { enabled: documentAiEnabled } = useDocumentAiStatus()
   const [linkTransferDialogOpen, setLinkTransferDialogOpen] = useState(false)
+  const [assetLinkTarget, setAssetLinkTarget] = useState<Transaction | null>(null)
   const [reimbursementTarget, setReimbursementTarget] = useState<
     { tx: Transaction; mode: ReimbursementDialogMode } | null
   >(null)
@@ -291,6 +299,7 @@ export default function TransactionsPage() {
   const grid = useTransactionsGridState()
   const [bulkCategory, setBulkCategory] = useState<string>('')
   const [bulkAddToGroupOpen, setBulkAddToGroupOpen] = useState(false)
+  const [bulkAssetLinkOpen, setBulkAssetLinkOpen] = useState(false)
   const [bulkTagInput, setBulkTagInput] = useState<string>('')
   const [createRuleOpen, setCreateRuleOpen] = useState(false)
   const [createRuleInitialData, setCreateRuleInitialData] = useState<RuleDialogInitialData | undefined>(undefined)
@@ -753,9 +762,31 @@ export default function TransactionsPage() {
   // a review hint, so a failure here must not stop the dialog from opening:
   // the row simply keeps the badge, and the toast says so.
   const markReadMutation = useMutation({
+    mutationKey: MARK_READ_KEY,
     mutationFn: ({ id, workspaceId }: { id: string; workspaceId?: string }) =>
       transactions.markRead(id, workspaceId),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['transactions'] }),
+    onError: (error) => {
+      toast.error(extractApiError(error))
+    },
+  })
+  // Every read call still in flight, by row. `isPending` follows only the last
+  // call: open, cancel and open again sends two, and the first can land after
+  // the second (issue #2039).
+  const pendingReadIds = useMutationState({
+    filters: { mutationKey: MARK_READ_KEY, status: 'pending' },
+    select: (mutation) => (mutation.state.variables as { id: string } | undefined)?.id,
+  })
+
+  // Issue #2039: the way back from opening a row. It closes the dialog, so
+  // the row is seen with its "new" badge again in the list.
+  const markUnreadMutation = useMutation({
+    mutationFn: ({ id, workspaceId }: { id: string; workspaceId?: string }) =>
+      transactions.markUnread(id, workspaceId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['transactions'] })
+      toast.success(t('transactions.markUnreadDone'))
+    },
     onError: (error) => {
       toast.error(extractApiError(error))
     },
@@ -772,13 +803,25 @@ export default function TransactionsPage() {
     },
   })
 
-  const openTransaction = (tx: Transaction) => {
+  const closeTransactionDialog = () => {
+    setDialogOpen(false)
+    setEditingTx(null)
+    setDuplicateDraft(null)
+    setPendingTransferCategoryUpdate(null)
+    // Drop any prior mutation error so reopening the dialog
+    // doesn't surface a stale message (issue #155).
+    createMutation.reset()
+    updateMutation.reset()
+  }
+
+  const openTransaction = (tx: Transaction, returnFocusTo?: HTMLButtonElement) => {
     // A viewer can open the row but cannot clear its marker, and a shared row
     // belongs to another workspace: skip a write that is bound to fail and
     // keep the dialog opening as before (issue #636).
     if (tx.is_read === false && canWrite && !tx.is_shared) {
       markReadMutation.mutate({ id: tx.id, workspaceId: currentWorkspace?.id })
     }
+    editorReturnFocus.current = returnFocusTo ?? null
     setEditingTx(tx)
     setDialogOpen(true)
   }
@@ -1025,6 +1068,10 @@ export default function TransactionsPage() {
     for (const a of accountsList ?? []) map.set(a.id, a)
     return map
   }, [accountsList])
+  // A new transaction never starts on a guessed account (#1114), but with the
+  // list filtered to one open account that account is the one meant (#460).
+  const filteredAccount = filterAccountIds.length === 1 ? accountById.get(filterAccountIds[0]) : undefined
+  const newTransactionAccountId = filteredAccount && !filteredAccount.is_closed ? filteredAccount.id : undefined
 
   const toggleSelectAll = () => {
     if (!selectableItems.length) return
@@ -1158,14 +1205,55 @@ export default function TransactionsPage() {
     setDialogOpen(true)
   }
 
-  const handleOpenCalendarTransaction = async (id: string) => {
+  // Read one transaction and open it. `isCurrent` drops the answer, and its
+  // error, once whoever asked has moved on.
+  const fetchAndOpen = async (
+    id: string,
+    { returnFocusTo, isCurrent = () => true }: { returnFocusTo?: HTMLButtonElement; isCurrent?: () => boolean } = {},
+  ) => {
     try {
       const tx = await transactions.get(id)
+      if (!isCurrent()) return
       setDuplicateDraft(null)
-      openTransaction(tx)
+      openTransaction(tx, returnFocusTo)
     } catch {
+      if (!isCurrent()) return
+      if (returnFocusTo?.isConnected) returnFocusTo.focus({ preventScroll: true })
       toast.error(t('common.error'))
     }
+  }
+
+  // A link that names one transaction (`?open=<id>`, from a plugin's
+  // notification, ADR 0098) opens it wherever its row is: the range and the
+  // page in view may not hold it. Once per navigation: following the link
+  // again opens it again, and nothing else on the page does. While it loads,
+  // whatever the person does next wins: another navigation, leaving the page,
+  // opening or closing a dialog, or switching workspace drops the link for
+  // good, so its late answer (or error) never shows.
+  const location = useLocation()
+  const openId = searchParams.get('open')
+  const pendingLink = useRef<symbol | null>(null)
+  const openLinked = useEffectEvent((id: string, link: symbol) =>
+    fetchAndOpen(id, { isCurrent: () => pendingLink.current === link }),
+  )
+  // Before the effect that starts a link: on the first render both run, and
+  // this one must not drop the link the other has just started.
+  useEffect(() => {
+    pendingLink.current = null
+  }, [dialogOpen, editingTx, currentWorkspace?.id])
+  useEffect(() => {
+    if (!openId) return
+    const link = Symbol(openId)
+    pendingLink.current = link
+    void openLinked(openId, link)
+    return () => {
+      if (pendingLink.current === link) pendingLink.current = null
+    }
+  }, [openId, location.key])
+
+  const handleOpenCalendarTransaction = (id: string, returnFocusTo?: HTMLButtonElement) => {
+    pendingLink.current = null
+    return fetchAndOpen(id, { returnFocusTo })
   }
 
   // Flags are something to come back to and the review queue holds whatever
@@ -1382,7 +1470,16 @@ export default function TransactionsPage() {
               the column can be dragged down to 41px, narrower than a single
               badge, and there the badges clip at the cell edge instead. */}
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 overflow-hidden">
-            <p className="max-w-full text-sm font-semibold text-foreground truncate">{tx.description}</p>
+            {/* A long description truncates; the hint shows it in full, also
+                to a viewer who cannot open the row. */}
+            <Hint label={tx.description}>
+              <p
+                tabIndex={0}
+                className="max-w-full text-sm font-semibold text-foreground truncate rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {tx.description}
+              </p>
+            </Hint>
             {tx.group_id && (
               <span
                 className="inline-flex max-w-full items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-violet-700 bg-violet-50 border border-violet-200 dark:bg-violet-950/40 dark:text-violet-300 dark:border-violet-900 px-1.5 py-0.5 rounded-full"
@@ -1514,6 +1611,15 @@ export default function TransactionsPage() {
                 <span className="truncate">{t('transactions.recurringBadge')}</span>
               </span>
             )}
+            {/* The API sends the links only with the assets module on; the
+                dialog behind the click goes through the module's routes. A
+                viewer opens it to read the links. */}
+            {tx.asset_links && tx.asset_links.length > 0 && (
+              <AssetLinkChip
+                links={tx.asset_links}
+                onClick={assetsOn && !tx.is_shared ? () => setAssetLinkTarget(tx) : undefined}
+              />
+            )}
             {tx.installment_number != null && tx.total_installments != null && (
               <span
                 className="inline-flex shrink-0 items-center text-[10px] font-bold tabular-nums text-amber-700 dark:text-amber-400 bg-amber-100 dark:bg-amber-500/20 border border-amber-200 dark:border-amber-500/30 px-1.5 py-0.5 rounded-full"
@@ -1616,12 +1722,28 @@ export default function TransactionsPage() {
             {renderAmountCell(tx)}
           </TableCell>
         )
-      case 'payee':
+      case 'payee': {
+        // A long name truncates so it cannot run over the amount; the hint
+        // shows it in full, also to a viewer who cannot open the row.
+        const payee = tx.payee_name ?? tx.payee
         return (
-          <TableCell key={col.id} style={widthStyle} className={`${baseClass} text-sm text-muted-foreground`}>
-            {tx.payee_name ?? tx.payee ?? <span className="text-muted-foreground">—</span>}
+          <TableCell key={col.id} style={widthStyle} className={`${baseClass} text-sm text-muted-foreground max-w-0`}>
+            {payee ? (
+              <Hint label={payee}>
+                <span
+                  tabIndex={0}
+                  data-testid="transaction-payee"
+                  className="block truncate rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {payee}
+                </span>
+              </Hint>
+            ) : (
+              <span className="text-muted-foreground">—</span>
+            )}
           </TableCell>
         )
+      }
       case 'notes': {
         const text = tx.notes ? stripHashtags(tx.notes) : ''
         return (
@@ -1696,9 +1818,25 @@ export default function TransactionsPage() {
     && !selectedSingleTx.is_ignored && !selectedSingleTx.exclude_from_pnl
     ? selectedSingleTx
     : null
+  // A payout comes in as a credit; the server refuses a transfer leg too.
+  // Offered where the server would accept the link, and where links already
+  // exist so they can be edited or removed.
+  const assetLinkableTx = assetsOn && selectedSingleTx
+    && (canLinkAsPayout(selectedSingleTx) || (selectedSingleTx.asset_links?.length ?? 0) > 0)
+    ? selectedSingleTx
+    : null
   // The flag action unflags when every selected row is already flagged,
   // and flags the whole selection otherwise.
   const selectedRows = filteredItems.filter(tx => selectedIds.has(tx.id))
+  // One row opens its own dialog, where a credit can be split or its links
+  // edited; several link whole, skipping what cannot be linked.
+  const canOpenAssetLink = !!assetLinkableTx
+    || (assetsOn && canWrite && selectedRows.length > 1 && selectedRows.some(isUnlinkedPayout))
+  const openAssetLink = () => {
+    if (assetLinkableTx) setAssetLinkTarget(assetLinkableTx)
+    else setBulkAssetLinkOpen(true)
+  }
+  const assetLinkLabel = assetLinkableTx?.asset_links?.length ? t('assetIncome.editLink') : t('assetIncome.linkAction')
   const selectionAllFlagged = selectedRows.length > 0 && selectedRows.every(tx => tx.is_flagged)
   const toggleFlagOnSelection = () => {
     if (selectedIds.size === 0) return
@@ -1979,12 +2117,12 @@ export default function TransactionsPage() {
                         ? setRecurringSource
                         : undefined
                     }
-                    onClick={(t) => {
+                    onClick={(t, returnFocusTo) => {
                       if (t.is_shared) {
                         if (t.group_id) navigate(`/groups/${t.group_id}`)
                         return
                       }
-                      openTransaction(t)
+                      openTransaction(t, returnFocusTo)
                     }}
                   />
                 ))}
@@ -2131,6 +2269,13 @@ export default function TransactionsPage() {
                         <ContextMenuItem onSelect={() => setReimbursementTarget({ tx: reimbursableTx, mode: 'anchors' })}>
                           <Undo2 className="me-2 h-4 w-4 rotate-180" />
                           {t('reimbursements.linkAsReimbursement')}
+                        </ContextMenuItem>
+                      )}
+
+                      {canOpenAssetLink && (
+                        <ContextMenuItem onSelect={openAssetLink}>
+                          <Coins className="me-2 h-4 w-4" />
+                          {assetLinkLabel}
                         </ContextMenuItem>
                       )}
 
@@ -2345,6 +2490,8 @@ export default function TransactionsPage() {
                 if (next) bulkCategorizeMutation.mutate({ ids: Array.from(selectedIds), categoryId: next })
               }}
               onOpenGroup={groupsOn ? () => setBulkAddToGroupOpen(true) : undefined}
+              onOpenAssetLink={canOpenAssetLink ? openAssetLink : undefined}
+              assetLinkLabel={assetLinkLabel}
               allFlagged={selectionAllFlagged}
               flagPending={bulkFlagMutation.isPending}
               onToggleFlag={toggleFlagOnSelection}
@@ -2404,44 +2551,49 @@ export default function TransactionsPage() {
               groups={categoryGroupsList ?? []}
               placeholder={t('transactions.selectCategory')}
               disabled={bulkCategorizeMutation.isPending}
-              className="w-44 md:w-56 h-auto py-2 border-transparent bg-transparent hover:bg-muted/60 focus:bg-muted/60 focus-visible:ring-0"
+              className="w-44 md:w-56 min-w-16 shrink h-auto py-2 border-transparent bg-transparent hover:bg-muted/60 focus:bg-muted/60 focus-visible:ring-0"
               contentProps={{ side: 'top', sideOffset: 8 }}
             />
 
             <div className="w-px bg-border/60 self-stretch" />
 
+            {/* Labels show only where they fit beside the open sidebar in the
+                longer languages: the short ones from xl, the long from 2xl. */}
             {/* Add to group — opens a dialog to configure share type and
                 members. Mirrors the per-tx splits options (issue #156). */}
             {groupsOn && (
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={bulkAddToGroupMutation.isPending}
-                onClick={() => setBulkAddToGroupOpen(true)}
-                title={t('transactions.addToGroup')}
-                className="h-8 px-3 shrink-0 text-sm"
-              >
-                <Users size={15} className="lg:me-1.5" />
-                <span className="hidden lg:inline">{t('transactions.addToGroup')}</span>
-              </Button>
+              <Hint label={t('transactions.addToGroup')}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={bulkAddToGroupMutation.isPending}
+                  onClick={() => setBulkAddToGroupOpen(true)}
+                  aria-label={t('transactions.addToGroup')}
+                  className="h-8 px-3 shrink-0 text-sm"
+                >
+                  <Users size={15} className="xl:me-1.5" />
+                  <span className="hidden xl:inline">{t('transactions.addToGroup')}</span>
+                </Button>
+              </Hint>
             )}
 
             <div className="w-px bg-border/60 self-stretch" />
 
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={bulkFlagMutation.isPending}
-              onClick={toggleFlagOnSelection}
-              title={selectionAllFlagged ? t('transactions.unflagAction') : t('transactions.flagAction')}
-              aria-label={selectionAllFlagged ? t('transactions.unflagAction') : t('transactions.flagAction')}
-              className="h-8 px-3 shrink-0 text-sm"
-            >
-              {/* Icon only at every width: with Create Rule showing for a
-                  single row, a label here pushes Delete out of the bar.
-                  The title and aria-label carry the name. */}
-              <Flag size={15} className={cn(selectionAllFlagged && 'fill-current text-amber-600 dark:text-amber-400')} />
-            </Button>
+            <Hint label={selectionAllFlagged ? t('transactions.unflagAction') : t('transactions.flagAction')}>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={bulkFlagMutation.isPending}
+                onClick={toggleFlagOnSelection}
+                aria-label={selectionAllFlagged ? t('transactions.unflagAction') : t('transactions.flagAction')}
+                className="h-8 px-3 shrink-0 text-sm"
+              >
+                {/* Icon only at every width: with Create Rule showing for a
+                    single row, a label here pushes Delete out of the bar.
+                    The hint and aria-label carry the name. */}
+                <Flag size={15} className={cn(selectionAllFlagged && 'fill-current text-amber-600 dark:text-amber-400')} />
+              </Button>
+            </Hint>
 
             <div className="w-px bg-border/60 self-stretch" />
 
@@ -2465,93 +2617,127 @@ export default function TransactionsPage() {
                   }
                 }}
               />
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={!bulkTagInput.trim() || bulkAddTagsMutation.isPending}
-                onClick={() => {
-                  const tagList = bulkTagInput.trim().split(/[\s,]+/).filter(Boolean)
-                  if (tagList.length === 0) return
-                  bulkAddTagsMutation.mutate({ ids: Array.from(selectedIds), tags: tagList })
-                }}
-                className="h-8 w-8 px-0 shrink-0"
-                title={t('transactions.bulkAddTags')}
-              >
-                <Check size={15} />
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={!bulkTagInput.trim() || bulkRemoveTagsMutation.isPending}
-                onClick={() => {
-                  const tagList = bulkTagInput.trim().split(/[\s,]+/).filter(Boolean)
-                  if (tagList.length === 0) return
-                  bulkRemoveTagsMutation.mutate({ ids: Array.from(selectedIds), tags: tagList })
-                }}
-                className="h-8 w-8 px-0 shrink-0"
-                title={t('transactions.bulkRemoveTags', 'Remove tags')}
-              >
-                <X size={15} />
-              </Button>
+              <Hint label={t('transactions.bulkAddTags')}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={!bulkTagInput.trim() || bulkAddTagsMutation.isPending}
+                  onClick={() => {
+                    const tagList = bulkTagInput.trim().split(/[\s,]+/).filter(Boolean)
+                    if (tagList.length === 0) return
+                    bulkAddTagsMutation.mutate({ ids: Array.from(selectedIds), tags: tagList })
+                  }}
+                  className="h-8 w-8 px-0 shrink-0"
+                  aria-label={t('transactions.bulkAddTags')}
+                >
+                  <Check size={15} />
+                </Button>
+              </Hint>
+              <Hint label={t('transactions.bulkRemoveTags', 'Remove tags')}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={!bulkTagInput.trim() || bulkRemoveTagsMutation.isPending}
+                  onClick={() => {
+                    const tagList = bulkTagInput.trim().split(/[\s,]+/).filter(Boolean)
+                    if (tagList.length === 0) return
+                    bulkRemoveTagsMutation.mutate({ ids: Array.from(selectedIds), tags: tagList })
+                  }}
+                  className="h-8 w-8 px-0 shrink-0"
+                  aria-label={t('transactions.bulkRemoveTags', 'Remove tags')}
+                >
+                  <X size={15} />
+                </Button>
+              </Hint>
             </div>
 
             <div className="w-px bg-border/60 self-stretch" />
 
             {/* Link transfer */}
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={!canOpenLinkDialog}
-              title={linkDisabledTooltip ?? t('transactions.linkAsTransfer')}
-              onClick={() => setLinkTransferDialogOpen(true)}
-              className="h-8 px-3 shrink-0 text-sm"
-            >
-              <ArrowLeftRight size={15} className="me-1.5" />
-              <span className="hidden lg:inline">{t('transactions.linkAsTransfer')}</span>
-            </Button>
+            <Hint label={linkDisabledTooltip ?? t('transactions.linkAsTransfer')}>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!canOpenLinkDialog}
+                aria-label={t('transactions.linkAsTransfer')}
+                aria-description={linkDisabledTooltip}
+                onClick={() => setLinkTransferDialogOpen(true)}
+                className="h-8 px-3 shrink-0 text-sm"
+              >
+                <ArrowLeftRight size={15} className="2xl:me-1.5" />
+                <span className="hidden 2xl:inline">{t('transactions.linkAsTransfer')}</span>
+              </Button>
+            </Hint>
 
             <div className="w-px bg-border/60 self-stretch" />
+
+            {/* Link to a holding: icon only, like the flag, to leave Delete room */}
+            {assetsOn && (
+              <>
+                <Hint label={assetLinkLabel}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={!canOpenAssetLink}
+                    onClick={openAssetLink}
+                    aria-label={assetLinkLabel}
+                    className="h-8 px-3 shrink-0 text-sm"
+                  >
+                    <Coins size={15} />
+                  </Button>
+                </Hint>
+
+                <div className="w-px bg-border/60 self-stretch" />
+              </>
+            )}
 
             {/* Create Rule — only when exactly one non-shared transaction is selected */}
             {rulesOn && selectedIds.size === 1 && (() => {
               const selectedTx = filteredItems.find(tx => selectedIds.has(tx.id))
               if (!selectedTx || selectedTx.is_shared) return null
               return (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => handleCreateRuleFromTransaction(selectedTx)}
-                  className="h-8 px-3 shrink-0 text-sm"
-                  title={t('transactions.createRule')}
-                >
-                  <SlidersHorizontal size={15} className="lg:me-1.5" />
-                  <span className="hidden lg:inline">{t('transactions.createRule')}</span>
-                </Button>
+                <Hint label={t('transactions.createRule')}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => handleCreateRuleFromTransaction(selectedTx)}
+                    className="h-8 px-3 shrink-0 text-sm"
+                    aria-label={t('transactions.createRule')}
+                  >
+                    <SlidersHorizontal size={15} className="2xl:me-1.5" />
+                    <span className="hidden 2xl:inline">{t('transactions.createRule')}</span>
+                  </Button>
+                </Hint>
               )
             })()}
 
             {/* Bulk Delete */}
-            <Button
-              size="sm"
-              variant="destructive"
-              onClick={() => setBulkDeleteConfirmOpen(true)}
-              disabled={bulkDeleteMutation.isPending}
-              className="h-8 px-3 shrink-0 text-sm"
-            >
-              <Trash2 size={15} className="lg:me-1.5" />
-              <span className="hidden lg:inline">{t('common.delete')}</span>
-            </Button>
+            <Hint label={t('common.delete')}>
+              <Button
+                size="sm"
+                variant="destructive"
+                onClick={() => setBulkDeleteConfirmOpen(true)}
+                disabled={bulkDeleteMutation.isPending}
+                className="h-8 px-3 shrink-0 text-sm"
+                aria-label={t('common.delete')}
+              >
+                <Trash2 size={15} className="xl:me-1.5" />
+                <span className="hidden xl:inline">{t('common.delete')}</span>
+              </Button>
+            </Hint>
 
             <div className="ms-auto" />
 
             {/* Close */}
-            <button
-              onClick={() => { setSelectedIds(new Set()); setBulkCategory(''); setBulkTagInput('') }}
-              className="text-muted-foreground hover:text-foreground p-2 shrink-0 self-center rounded-lg hover:bg-muted/60"
-              title={t('common.close', 'Close')}
-            >
-              <X size={16} />
-            </button>
+            <Hint label={t('common.close', 'Close')}>
+              <button
+                onClick={() => { setSelectedIds(new Set()); setBulkCategory(''); setBulkTagInput('') }}
+                className="text-muted-foreground hover:text-foreground p-2 shrink-0 self-center rounded-lg hover:bg-muted/60"
+                aria-label={t('common.close', 'Close')}
+              >
+                <X size={16} />
+              </button>
+            </Hint>
             </div>
           </div>
         </div>
@@ -2594,6 +2780,22 @@ export default function TransactionsPage() {
         accounts={accountsList ?? []}
       />
 
+      {assetsOn && (
+        <AssetIncomeLinkDialog
+          open={assetLinkTarget != null}
+          onClose={() => setAssetLinkTarget(null)}
+          transaction={assetLinkTarget}
+        />
+      )}
+      {assetsOn && (
+        <BulkAssetLinkDialog
+          open={bulkAssetLinkOpen}
+          onClose={() => setBulkAssetLinkOpen(false)}
+          onLinked={(noRate) => setSelectedIds(new Set(noRate))}
+          transactions={selectedRows}
+        />
+      )}
+
       {/* Transfer Dialog */}
       {documentAiEnabled && <ReceiptScanDialog open={receiptDialogOpen} onOpenChange={setReceiptDialogOpen} />}
       <TransferDialog
@@ -2607,18 +2809,11 @@ export default function TransactionsPage() {
       {/* Add/Edit Dialog */}
       <TransactionDialog
         open={dialogOpen}
-        onClose={() => {
-          setDialogOpen(false)
-          setEditingTx(null)
-          setDuplicateDraft(null)
-          setPendingTransferCategoryUpdate(null)
-          // Drop any prior mutation error so reopening the dialog
-          // doesn't surface a stale message (issue #155).
-          createMutation.reset()
-          updateMutation.reset()
-        }}
+        returnFocusRef={editorReturnFocus}
+        onClose={closeTransactionDialog}
         transaction={editingTx}
         duplicateDraft={duplicateDraft}
+        defaultAccountId={newTransactionAccountId}
         formResetKey={formResetKey}
         categories={categoriesList ?? []}
         categoryGroups={categoryGroupsList ?? []}
@@ -2637,6 +2832,17 @@ export default function TransactionsPage() {
           setEditingTx(null)
           handleCreateRuleFromTransaction(tx)
         }}
+        // Same rule as opening: a viewer cannot write the marker, and a shared
+        // row belongs to another workspace (issues #636, #2039).
+        onMarkUnread={editingTx && canWrite && !editingTx.is_shared ? () => {
+          markUnreadMutation.mutate({ id: editingTx.id, workspaceId: currentWorkspace?.id })
+          closeTransactionDialog()
+        } : undefined}
+        // Wait for every read call sent for this row, so none can land after
+        // this one and clear the marker again.
+        markUnreadDisabled={
+          (!!editingTx && pendingReadIds.includes(editingTx.id)) || markUnreadMutation.isPending
+        }
         loading={createMutation.isPending || updateMutation.isPending || deleteMutation.isPending || unlinkTransferMutation.isPending}
         error={createMutation.error || updateMutation.error ? extractApiError(createMutation.error || updateMutation.error) : null}
         isSynced={editingTx?.source === 'sync'}

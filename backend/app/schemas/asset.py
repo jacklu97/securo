@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 
 from app.core.currency import clean_currency_input, parse_supported_currency
 from app.core.money import MAX_MONEY_AMOUNT, bounded_asset_value
-from app.schemas.ordering import OrderedIds
+from app.schemas.ordering import ListPosition, OrderedIds
 
 
 def _bounded_asset_amount(value: Optional[Decimal], field: str) -> Optional[Decimal]:
@@ -34,6 +34,7 @@ AssetValuationMethod = Literal["manual", "growth_rule", "market_price"]
 
 class AssetCreate(BaseModel):
     name: str
+    display_name: Optional[str] = Field(None, max_length=255)
     type: str
     currency: str = "USD"
     units: Optional[Decimal] = None
@@ -48,8 +49,9 @@ class AssetCreate(BaseModel):
     growth_frequency: Optional[str] = None
     growth_start_date: Optional[_date] = None
     is_archived: bool = False
-    position: int = 0
+    position: ListPosition = 0
     group_id: Optional[uuid.UUID] = None
+    asset_class_id: Optional[uuid.UUID] = None
     external_id: Optional[str] = None
     # Market-priced assets: ticker is enough to create one. The service
     # fetches the live quote on create and seeds the first AssetValue.
@@ -94,9 +96,18 @@ class AssetCreate(BaseModel):
             raise ValueError("external_id must be at most 255 characters")
         return normalized
 
+    @field_validator("display_name")
+    @classmethod
+    def normalize_display_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        return trimmed or None
+
 
 class AssetUpdate(BaseModel):
     name: Optional[str] = None
+    display_name: Optional[str] = Field(None, max_length=255)
     type: Optional[str] = None
     currency: Optional[str] = None
     units: Optional[Decimal] = None
@@ -110,11 +121,12 @@ class AssetUpdate(BaseModel):
     growth_frequency: Optional[str] = None
     growth_start_date: Optional[_date] = None
     is_archived: Optional[bool] = None
-    position: Optional[int] = None
+    position: Optional[ListPosition] = None
     # Use a sentinel to differentiate "don't change group" (field omitted)
     # from "remove from group" (explicit null). Pydantic's exclude_unset
     # already handles this via model_dump.
     group_id: Optional[uuid.UUID] = None
+    asset_class_id: Optional[uuid.UUID] = None
     ticker: Optional[str] = None
     ticker_exchange: Optional[str] = None
 
@@ -131,6 +143,14 @@ class AssetUpdate(BaseModel):
     def clean_currency(cls, value: object) -> object:
         return clean_currency_input(value, allow_null=False)
 
+    @field_validator("display_name")
+    @classmethod
+    def normalize_display_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        return trimmed or None
+
 
 class AssetReorder(BaseModel):
     """The holdings of one wallet (or of no wallet) in the order to show them."""
@@ -142,6 +162,7 @@ class AssetRead(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID
     name: str
+    display_name: Optional[str] = None
     type: str
     currency: str
     units: Optional[float] = None
@@ -170,6 +191,8 @@ class AssetRead(BaseModel):
     isin: Optional[str] = None
     maturity_date: Optional[_date] = None
     group_id: Optional[uuid.UUID] = None
+    asset_class_id: Optional[uuid.UUID] = None
+    asset_class_source: Optional[str] = None
     ticker: Optional[str] = None
     ticker_exchange: Optional[str] = None
     last_price: Optional[float] = None
@@ -178,6 +201,11 @@ class AssetRead(BaseModel):
     # Date the sync provider says current_value refers to. Lets the UI flag a
     # synced position whose provider stopped updating the value.
     provider_value_date: Optional[_date] = None
+    # The provider reports this open holding as withdrawn with no record of a
+    # sale: it is held at its last known value until the person confirms.
+    unconfirmed_withdrawal: bool = False
+    # A synced holding whose sale date the person entered, so they can clear it.
+    sale_can_be_undone: bool = False
     # Ledger-derived fields (issue #235). average_price = weighted-average cost
     # per unit (preço médio); total_invested = cost basis of the held units;
     # realized_gain = cumulative gain/loss from sells; transaction_count lets
@@ -196,6 +224,14 @@ class AssetRead(BaseModel):
     average_sell_price: Optional[float] = None
     sold_cost: Optional[float] = None
     sale_proceeds: Optional[float] = None
+    # Payouts (ADR 0100), on list and single reads, before tax and in the
+    # holding's currency. `payout_total` is everything paid out that its
+    # return counts, so price gain plus this is its total return; null with
+    # none. `yield_on_cost` is the income received in the last twelve months
+    # as a percentage of what the units held cost; null once any were sold in
+    # that time.
+    payout_total: Optional[float] = None
+    yield_on_cost: Optional[float] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -281,10 +317,20 @@ class MarketSymbolQuote(BaseModel):
     exchange: Optional[str] = None
     currency: str
     price: float
+    # The trading day the price is from, None when the provider can't say.
+    # For the server's own use: it dates the stored value.
+    price_on: Optional[_date] = Field(default=None, exclude=True)
+    # The day of a split after it that the price is already divided by.
+    split_on: Optional[_date] = Field(default=None, exclude=True)
     quote_type: Optional[str] = None  # EQUITY, ETF, CRYPTOCURRENCY, MUTUALFUND, ...
     # Fully-formed logo URL if the provider can derive one. Caller stores
     # this verbatim on the asset; no further processing required.
     logo_url: Optional[str] = None
+
+    @property
+    def units_on(self) -> Optional[_date]:
+        """The day whose units the price is quoted in, as `LatestClose.units_on`."""
+        return self.split_on or self.price_on
 
 
 class AssetPriceRefreshResult(BaseModel):
@@ -407,6 +453,25 @@ class MoneyWeightedSeriesRead(BaseModel):
     benchmark_flows: dict[str, list[tuple[float, float]]] = Field(default_factory=dict)
 
 
+class HoldingPerformanceRead(BaseModel):
+    """One holding's flow-adjusted return inside the portfolio window."""
+
+    asset_id: uuid.UUID
+    name: str
+    ticker: Optional[str] = None
+    currency: str
+    #: The holding's own observed start, which can be later than the portfolio
+    #: window when it was bought during the period.
+    start_date: _date
+    end_date: _date
+    coverage_reason: Literal["period_start", "since_added", "valuation_history"]
+    period_return_pct: Optional[float] = None
+    #: Link-adjusted share of the portfolio return over the same observations.
+    contribution_pct: Optional[float] = None
+    weight_start_pct: Optional[float] = None
+    weight_end_pct: Optional[float] = None
+
+
 class PortfolioPerformanceRead(BaseModel):
     benchmark_symbol: Optional[str] = None
     benchmark_provider: Optional[str] = None
@@ -422,9 +487,12 @@ class PortfolioPerformanceRead(BaseModel):
     excess_return: Optional[float] = None
     benchmarks: list[BenchmarkPerformanceRead] = Field(default_factory=list)
     points: list[PortfolioPerformancePoint] = Field(default_factory=list)
+    holdings: list[HoldingPerformanceRead] = Field(default_factory=list)
     # Only for the money-weighted method, so the client can measure a range.
     money_weighted: Optional[MoneyWeightedSeriesRead] = None
     risk: Optional[PortfolioRiskRead] = None
+    # Payouts recorded in these currencies are left out: no rate converts them.
+    unconverted_payout_currencies: list[str] = Field(default_factory=list)
 
 
 class AssetValueCreate(BaseModel):

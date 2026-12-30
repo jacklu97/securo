@@ -11,6 +11,7 @@ from pydantic import (
     Field,
     computed_field,
     field_validator,
+    model_validator,
 )
 
 from app.core.currency import clean_currency_input
@@ -21,7 +22,10 @@ from app.schemas.transaction_category_line import (
 )
 
 WeekendAdjustment = Literal["none", "previous_friday", "next_monday"]
-RecurringFrequency = Literal["weekly", "biweekly", "monthly", "quarterly", "semiannual", "yearly"]
+RecurringFrequency = Literal[
+    "weekly", "biweekly", "fourweekly", "monthly", "quarterly", "semiannual",
+    "yearly", "biennial", "triennial",
+]
 DayOfMonth = Annotated[int, Field(ge=1, le=31)]
 # Months never have fewer than eighteen business days; 23 is the most any
 # month has, so a larger number could only ever mean "the last one".
@@ -36,9 +40,14 @@ def _validate_holiday_calendar(value):
         return None
     from app.services.business_days import is_supported_holiday_calendar
 
-    country, _, subdivision = str(value).strip().partition("-")
-    if not country:
+    text = str(value).strip()
+    if not text:
         return None
+    country, _, subdivision = text.partition("-")
+    if not country:
+        # A subdivision alone names no calendar; taking it for "none" would
+        # silently drop the holidays.
+        raise ValueError(f"Unsupported holiday calendar: {value}")
     code = country.upper() + (f"-{subdivision}" if subdivision else "")
     if not is_supported_holiday_calendar(code):
         # Subdivision codes are mostly upper case (SP, NY) but not all of
@@ -70,19 +79,32 @@ MatchKeywords = Annotated[
     Optional[Annotated[str, Field(max_length=500)]], BeforeValidator(_normalize_keywords)
 ]
 
+# A bill that ends before it starts has no occurrence at all. Ending on the
+# start day is one occurrence and is allowed.
+END_BEFORE_START = "end_date cannot be before start_date"
+# Switching on a bill whose end comes before its next occurrence would leave it
+# on with nothing left to generate.
+ALREADY_ENDED = "This recurring transaction has already ended. Move its end date to turn it back on."
+
+
+def ends_before_start(start: Optional[_Date], end: Optional[_Date]) -> bool:
+    return start is not None and end is not None and end < start
+
 
 class RecurringTransactionCreate(BaseModel):
     description: str
     amount: Decimal
     currency: str = "USD"
     type: Literal["debit", "credit"]
-    frequency: str  # weekly, biweekly, monthly, quarterly, semiannual, yearly
+    frequency: str  # one of RecurringFrequency
     weekend_adjustment: WeekendAdjustment = "none"
     day_of_month: Optional[DayOfMonth] = None
     business_day: Optional[BusinessDay] = None
     count_saturdays: bool = False
     holiday_calendar: Optional[HolidayCalendar] = None
     grace_days: GraceDays = 0
+    payee_id: Optional[uuid.UUID] = None
+    follow_last_amount: bool = False
     match_keywords: MatchKeywords = None
     amount_tolerance_percent: AmountTolerance = Decimal("0")
     start_date: _Date
@@ -113,6 +135,12 @@ class RecurringTransactionCreate(BaseModel):
     def check_amount_bounds(cls, value: Decimal) -> Decimal:
         return bounded_money(value)
 
+    @model_validator(mode="after")
+    def check_date_range(self) -> "RecurringTransactionCreate":
+        if ends_before_start(self.start_date, self.end_date):
+            raise ValueError(END_BEFORE_START)
+        return self
+
 
 class RecurringTransactionUpdate(BaseModel):
     description: Optional[str] = None
@@ -126,6 +154,8 @@ class RecurringTransactionUpdate(BaseModel):
     count_saturdays: Optional[bool] = None
     holiday_calendar: Optional[HolidayCalendar] = None
     grace_days: Optional[GraceDays] = None
+    payee_id: Optional[uuid.UUID] = None
+    follow_last_amount: Optional[bool] = None
     match_keywords: MatchKeywords = None
     amount_tolerance_percent: Optional[AmountTolerance] = None
     start_date: Optional[_Date] = None
@@ -178,6 +208,8 @@ class RecurringTransactionRead(BaseModel):
     count_saturdays: bool = False
     holiday_calendar: Optional[str] = None
     grace_days: int = 0
+    payee_id: Optional[uuid.UUID] = None
+    follow_last_amount: bool = False
     match_keywords: Optional[str] = None
     amount_tolerance_percent: float = 0
     start_date: _Date
@@ -212,6 +244,29 @@ class RecurringTransactionRead(BaseModel):
             count_saturdays=self.count_saturdays,
             holiday_calendar=self.holiday_calendar,
         )
+
+
+class RecurringGenerateNow(BaseModel):
+    """Which occurrence the caller is asking for: the bill's ``next_occurrence``
+    as it was shown. The request is refused when the bill has moved on."""
+
+    next_occurrence: _Date
+
+
+class RecurringGenerateNowRead(BaseModel):
+    """One bill's next occurrence, generated on request.
+
+    Exactly one of the two counts is 1: a row was written, or a real charge
+    that already paid the occurrence is linked to the bill instead, by this
+    request or since before it. ``due_date`` is the day that occurrence was
+    due: the request names the nominal date, and the bill's weekend or
+    business-day rule may have changed since the caller read it.
+    """
+
+    generated: int
+    linked: int
+    due_date: _Date
+    recurring: RecurringTransactionRead
 
 
 class RecurringMonthSummary(BaseModel):

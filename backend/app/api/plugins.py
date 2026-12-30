@@ -35,6 +35,7 @@ from app.schemas.plugin import (
     PluginDetailRead,
     PluginItemRead,
     PluginPlanRead,
+    PluginReleaseNotesRead,
 )
 
 
@@ -63,7 +64,7 @@ def _catalog_read(item: service.CatalogItem) -> PluginCatalogRead:
         **entry.model_dump(
             exclude={
                 "manifest", "manifest_sha256", "readme", "readme_sha256", "archive", "archive_sha256",
-                "icon",
+                "release_notes", "release_notes_sha256", "icon",
             }
         ),
         owner=entry.owner,
@@ -89,6 +90,8 @@ def _plan_read(plan: service.PluginPlan) -> PluginPlanRead:
         default_categories=list(plan.sync.default_categories),
         code=plan.code.__dict__ if plan.code else None,
         themes=plan.themes,
+        whats_new=[PluginReleaseNotesRead.model_validate(release) for release in plan.whats_new],
+        repository=plan.repository,
         **{b: items(b) for b in ("create", "update", "delete", "keep", "release", "existing", "unresolved")},
     )
 
@@ -279,13 +282,18 @@ async def sync_connection(
     ctx: WorkspaceContext = Depends(current_writable_workspace),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """Sync now, and wait for it (the plugin's timeout bounds the wait). 409 for one that only runs routines."""
+    """Sync now, and wait for it (the plugin's timeout bounds the wait).
+
+    409 while the connection is busy, and for one that only runs routines.
+    """
     connection = await _connection_guarded(connections.get_connection(session, ctx.workspace.id, connection_id))
     integration = await connections.integration_of(session, connection)
     if integration is not None and not integration.syncs:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This connection doesn't sync; it runs its routines")
     try:
         synced = await connections.sync(session, connection)
+    except connections.ConnectionBusy as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except quota_service.SyncPausedError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=exc.detail())
     except connection_service.WorkspaceSuspendedError as exc:
@@ -421,9 +429,15 @@ async def get_details(
     ctx: WorkspaceContext = Depends(current_workspace),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """One plugin from the catalog: its README and what it contains, fetched when it's opened."""
+    """One plugin from the catalog: its README, what it contains and its releases, fetched when it's opened."""
     details = await _guarded(service.details(session, ctx.workspace.id, f"{owner}/{name}"))
-    return PluginDetailRead(plugin=_catalog_read(details.item), readme=details.readme, contents=details.contents)
+    return PluginDetailRead(
+        plugin=_catalog_read(details.item),
+        readme=details.readme,
+        contents=details.contents,
+        releases=[PluginReleaseNotesRead.model_validate(release) for release in details.releases],
+        whats_new=[release.version for release in details.whats_new],
+    )
 
 
 @router.get("/{owner}/{name}/plan", response_model=PluginPlanRead)

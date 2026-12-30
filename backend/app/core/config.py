@@ -165,6 +165,12 @@ class Settings(BaseSettings):
     # Set explicitly only when the URL registered in the provider dashboard
     # differs from where the app is served.
     pluggy_oauth_redirect_uri: str = ""
+    # Where a bank's OAuth page may send the user back to when Pluggy Connect
+    # runs inside a native app (comma-separated). A mobile browser often can't
+    # close the bank's window by itself, so without this the user is left on a
+    # finished page outside the app. A token asks for one of these, never
+    # another address.
+    pluggy_app_oauth_redirect_uris: str = "com.usesecuro.securoapp://pluggy-oauth"
     # The signing secret of the application's webhook (whsec_...), from the
     # Pluggy Dashboard. Empty means no webhook: the route is not mounted and
     # connections sync on the hourly schedule only (ADR 0004). The previous
@@ -219,14 +225,14 @@ class Settings(BaseSettings):
 
     # FX Rates
     openexchangerates_app_id: str = ""
-    supported_currencies: str = "USD,EUR,GBP,BRL,CAD,AUD,CHF,ARS,JPY,MXN,INR,SEK,DKK,NOK,PLN,CZK,HUF,RON,CRC,IDR,COP,PEN,UYU,CLP,DOP,KZT,RUB,GTQ,PHP,UAH,NZD,VND,SGD,AZN,TRY,PKR,MDL,AED,THB,EGP,MYR,CNY,SAR,QAR,JMD,RSD,MKD,HKD,TWD,ZAR,GEL,ILS,TZS"  # comma-separated list
+    supported_currencies: str = "USD,EUR,GBP,BRL,CAD,AUD,CHF,ARS,JPY,MXN,INR,SEK,DKK,NOK,PLN,CZK,HUF,RON,CRC,IDR,COP,PEN,UYU,CLP,DOP,KZT,RUB,GTQ,PHP,UAH,NZD,VND,SGD,AZN,TRY,PKR,MDL,AED,THB,EGP,MYR,CNY,SAR,QAR,JMD,RSD,MKD,HKD,TWD,ZAR,GEL,ILS,TZS,MAD,ISK"  # comma-separated list
     fx_sync_mode: str = "on_demand"  # "on_demand" or "scheduled"
 
     # Storage
     storage_provider: Literal["local", "s3"] = "local"
     storage_local_path: str = "./data/attachments"
     storage_max_file_size_mb: int = 10
-    storage_allowed_extensions: str = "jpg,jpeg,png,webp,gif,heic,pdf,xml"
+    storage_allowed_extensions: str = "jpg,jpeg,png,webp,gif,heic,pdf,xml,csv"
     storage_max_attachments_per_transaction: int = 10
     # An invoice gathers more paper than a transaction does: the bill, the
     # fiscal document, a receipt, the contract behind it, and a correction
@@ -326,6 +332,9 @@ class Settings(BaseSettings):
     oidc_client_id: str = ""
     oidc_client_secret: SecretStr = SecretStr("")
     oidc_redirect_uri: str = ""  # defaults to {FRONTEND_URL}/api/auth/oidc/callback
+    # Where a native app may ask to be sent back to after the provider's page
+    # (comma-separated, exact match). Empty refuses every app (ADR 0108).
+    oidc_app_redirect_uris: str = "com.usesecuro.securoapp://oidc"
     oidc_scopes: str = "openid email profile"
     oidc_auto_register: bool = True
     oidc_existing_user_link_mode: str = "disabled"  # disabled|verified_email|email
@@ -445,6 +454,11 @@ class Settings(BaseSettings):
     # model are set by an admin in Admin Settings, not here.
     document_ai_max_pages: int = 20
     document_ai_max_file_size_mb: int = 10
+
+    # Issuing fiscal documents from invoices (ADR 0109). While off, no route,
+    # module or job of it is loaded. An issuer may contact a government system
+    # or another service, only for a document someone asked for.
+    fiscal_documents_enabled: bool = False
 
     @property
     def oidc_login_available(self) -> bool:

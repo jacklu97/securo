@@ -14,6 +14,8 @@ vi.mock('@/contexts/auth-context', () => ({
 vi.mock('@/hooks/use-display-locale', () => ({
   useDateLocale: () => 'en-US',
   useDisplayLocale: () => 'en-US',
+  useDisplayLocaleSettled: () => true,
+  useDisplayLocaleFailed: () => false,
 }))
 
 // Stands in for the attachment list: one button opens a preview, as a real file would.
@@ -73,6 +75,8 @@ it.each(['America/Los_Angeles', 'Pacific/Kiritimati'])(
       holiday_calendar: null,
       grace_days: 0,
       match_keywords: null,
+      payee_id: null,
+      follow_last_amount: false,
       amount_tolerance_percent: 0,
       start_date: '2026-01-08',
       end_date: null,
@@ -137,25 +141,41 @@ function renderNewTransaction(defaultAccountId?: string) {
       error={null}
     />,
   )
-  return screen.getByRole('option', { name: 'Zeta Bank' }).closest('select') as HTMLSelectElement
+  return screen.getByRole('combobox', { name: t('transactions.account') })
 }
 
-it('starts a new transaction with no account selected, so one must be chosen', () => {
-  const accountSelect = renderNewTransaction()
+it('starts a new transaction with no account selected, so one must be chosen', async () => {
+  const onSave = vi.fn()
+  vi.spyOn(currencies, 'list').mockResolvedValue([])
+  vi.spyOn(payees, 'list').mockResolvedValue([])
+  vi.spyOn(groups, 'list').mockResolvedValue([])
+  const { user } = renderWithProviders(
+    <TransactionDialog
+      open
+      onClose={vi.fn()}
+      transaction={null}
+      categories={[]}
+      categoryGroups={[]}
+      accounts={accountFixtures}
+      onSave={onSave}
+      loading={false}
+      error={null}
+    />,
+  )
+  const accountSelect = screen.getByRole('combobox', { name: t('transactions.account') })
 
-  expect(accountSelect).toHaveValue('')
-  // The placeholder shows in the closed field but is hidden from the open list.
-  const placeholder = accountSelect.selectedOptions[0]
-  expect(placeholder).toHaveTextContent(t('transactions.createCounterpartSelectAccount'))
-  expect(placeholder).toBeDisabled()
-  expect(placeholder).toHaveAttribute('hidden')
-  expect(accountSelect.validity.valueMissing).toBe(true)
+  expect(accountSelect).toHaveTextContent(t('transactions.createCounterpartSelectAccount'))
+
+  await user.type(screen.getByLabelText(t('transactions.description')), 'Groceries')
+  await user.type(screen.getByLabelText(t('transactions.amount')), '12')
+  await user.click(screen.getByRole('button', { name: t('common.save') }))
+  expect(onSave).not.toHaveBeenCalled()
 })
 
 it('keeps preselecting the account the form was opened from', () => {
   const accountSelect = renderNewTransaction('acc-z')
 
-  expect(accountSelect).toHaveValue('acc-z')
+  expect(accountSelect).toHaveTextContent('Zeta Bank')
   expect(screen.queryByText(t('transactions.createCounterpartSelectAccount'))).not.toBeInTheDocument()
 })
 
@@ -184,12 +204,13 @@ it('forgets a save variant the browser blocked, so a later plain Save just saves
   expect(onSave).not.toHaveBeenCalled()
 
   // Complete the form and use the plain Save button.
-  const accountSelect = screen.getByRole('option', { name: 'Zeta Bank' }).closest('select') as HTMLSelectElement
+  const accountSelect = screen.getByRole('combobox', { name: t('transactions.account') })
   const form = accountSelect.closest('form') as HTMLFormElement
   const [description, amount] = Array.from(form.querySelectorAll<HTMLInputElement>('input[required]'))
   await user.type(description, 'Groceries')
   await user.type(amount, '12')
-  await user.selectOptions(accountSelect, 'acc-z')
+  await user.click(accountSelect)
+  await user.click(await screen.findByRole('option', { name: 'Zeta Bank' }))
   await user.click(screen.getByRole('button', { name: t('common.save') }))
 
   expect(onSave).toHaveBeenCalledTimes(1)
@@ -603,7 +624,7 @@ it('records a payback with its own amount for each payer, the rest shared equall
   await user.click(await screen.findByRole('checkbox', { name: 'Jara' }))
   await user.click(screen.getByRole('checkbox', { name: 'Alatz' }))
   // Jara paid for two; Alatz, left blank, takes what is left of the credit.
-  await user.type(screen.getByRole('spinbutton', { name: 'Jara' }), '40')
+  await user.type(screen.getByRole('textbox', { name: 'Jara' }), '40')
   await user.click(screen.getByRole('button', { name: t('common.save') }))
 
   await vi.waitFor(() => expect(onSave).toHaveBeenCalled())
@@ -619,7 +640,7 @@ it('does not save a payback larger than the credit', async () => {
   await user.click(screen.getByRole('checkbox', { name: t('splitGroups.splitTransaction') }))
   await user.selectOptions(await screen.findByDisplayValue(t('splitGroups.shareEqual')), 'settlement')
   await user.click(await screen.findByRole('checkbox', { name: 'Jara' }))
-  await user.type(screen.getByRole('spinbutton', { name: 'Jara' }), '70')
+  await user.type(screen.getByRole('textbox', { name: 'Jara' }), '70')
   await user.click(screen.getByRole('button', { name: t('common.save') }))
 
   expect(onSave).not.toHaveBeenCalled()
@@ -636,15 +657,15 @@ it('reopens a payback with the amount each payer paid, and keeps it when saved u
     ],
   })
 
-  expect(await screen.findByRole('spinbutton', { name: 'Jara' })).toHaveValue(30)
-  expect(screen.getByRole('spinbutton', { name: 'Alatz' })).toHaveValue(15)
+  expect(await screen.findByRole('textbox', { name: 'Jara' })).toHaveValue('30.00')
+  expect(screen.getByRole('textbox', { name: 'Alatz' })).toHaveValue('15.00')
   await user.click(screen.getByRole('button', { name: t('common.save') }))
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
   expect(onSave.mock.calls[0][0]).not.toHaveProperty('payback')
 
   // A changed amount replaces the payback with the new parts.
-  await user.clear(screen.getByRole('spinbutton', { name: 'Alatz' }))
-  await user.type(screen.getByRole('spinbutton', { name: 'Alatz' }), '20')
+  await user.clear(screen.getByRole('textbox', { name: 'Alatz' }))
+  await user.type(screen.getByRole('textbox', { name: 'Alatz' }), '20')
   await user.click(screen.getByRole('button', { name: t('common.save') }))
   await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2))
   expect(onSave.mock.calls[1][0].payback.payers).toEqual([
@@ -661,8 +682,8 @@ it('reopens equal parts blank, and keeps a cent that went to a later payer', asy
       { id: 'set-2', group_id: 'g1', from_member_id: 'm-alatz', amount: 33 },
     ],
   })
-  expect(await screen.findByRole('spinbutton', { name: 'Jara' })).toHaveValue(null)
-  expect(screen.getByRole('spinbutton', { name: 'Alatz' })).toHaveValue(null)
+  expect(await screen.findByRole('textbox', { name: 'Jara' })).toHaveValue('')
+  expect(screen.getByRole('textbox', { name: 'Alatz' })).toHaveValue('')
   equal.unmount()
 
   // Jara typed 10, Alatz took the rest with the extra cent: both come back as recorded.
@@ -673,8 +694,8 @@ it('reopens equal parts blank, and keeps a cent that went to a later payer', asy
       { id: 'set-2', group_id: 'g1', from_member_id: 'm-alatz', amount: 10.01 },
     ],
   })
-  expect(await screen.findByRole('spinbutton', { name: 'Jara' })).toHaveValue(10)
-  expect(screen.getByRole('spinbutton', { name: 'Alatz' })).toHaveValue(10.01)
+  expect(await screen.findByRole('textbox', { name: 'Jara' })).toHaveValue('10.00')
+  expect(screen.getByRole('textbox', { name: 'Alatz' })).toHaveValue('10.01')
   await user.click(screen.getByRole('button', { name: t('common.save') }))
   await vi.waitFor(() => expect(onSave).toHaveBeenCalled())
   expect(onSave.mock.calls[0][0]).not.toHaveProperty('payback')
@@ -985,7 +1006,7 @@ describe('TransactionDialog reporting date override', () => {
 
     expect(screen.getByDisplayValue('2026-10-01')).toBeDisabled()
     expect(screen.getByRole('combobox', { name: t('transactions.colStatus') })).toBeDisabled()
-    expect(screen.getByRole('combobox', { name: t('transactions.colStatus') })).toHaveValue('posted')
+    expect(screen.getByRole('combobox', { name: t('transactions.colStatus') })).toHaveTextContent(t('transactions.statusPosted'))
     fireEvent.change(
       screen.getByLabelText(t('transactions.reportingDatePlaceholder')),
       { target: { value: '2026-09-30' } },
@@ -1134,6 +1155,12 @@ describe('TransactionDialog scroll region gutter (#458)', () => {
   it('leaves room for a classic scrollbar inside the padding', () => {
     const region = renderWithScrollbar(11)
     expect(region.style.getPropertyValue('--scrollbar-w')).toBe('11px')
+  })
+
+  it('insets the fields so a focused control keeps its ring', () => {
+    const region = renderWithScrollbar(0)
+    expect(region.className).toContain('ps-1')
+    expect(region.className).toContain('-ms-1')
   })
 })
 
@@ -1763,4 +1790,42 @@ it('shows propertyName for a secured loan and loan_kind badge for an unsecured l
   expect(await within(breakdownSection).findByText(/Main House/)).toBeInTheDocument()
   expect(within(breakdownSection).getByText(t('accounts.loanKinds.personal'))).toBeInTheDocument()
   expect(within(breakdownSection).queryByText(t('accounts.loanKinds.mortgage'))).not.toBeInTheDocument()
+})
+
+it('sends Hide from dashboard only when the checkbox changed (#2056)', async () => {
+  vi.spyOn(currencies, 'list').mockResolvedValue([])
+  vi.spyOn(payees, 'list').mockResolvedValue([])
+  vi.spyOn(groups, 'list').mockResolvedValue([])
+  const onSave = vi.fn()
+  const dialog = (hidden: boolean) => (
+    <TransactionDialog
+      open
+      onClose={vi.fn()}
+      transaction={transferLegFixture('unused', {
+        id: 'tx-yield', type: 'credit', amount: 3.34, source: 'sync', transfer_pair_id: null,
+        hide_from_dashboard: hidden,
+      })}
+      categories={[]}
+      categoryGroups={[]}
+      accounts={accountFixtures}
+      onSave={onSave}
+      loading={false}
+      error={null}
+      isSynced
+    />
+  )
+  const { user, rerender } = renderWithProviders(dialog(false))
+  // A rule saved from the dialog hides the row, and the refetch reaches the
+  // open dialog: an untouched checkbox must not send the old value back.
+  rerender(dialog(true))
+  // The untouched checkbox follows the refreshed row.
+  expect(screen.getByRole('checkbox', { name: new RegExp(t('transactions.hideFromDashboard')) })).toBeChecked()
+  await user.click(screen.getByRole('button', { name: t('common.save') }))
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+  expect(onSave.mock.calls[0][0]).not.toHaveProperty('hide_from_dashboard')
+
+  await user.click(screen.getByRole('checkbox', { name: new RegExp(t('transactions.hideFromDashboard')) }))
+  await user.click(screen.getByRole('button', { name: t('common.save') }))
+  await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(2))
+  expect(onSave.mock.calls[1][0].hide_from_dashboard).toBe(false)
 })
