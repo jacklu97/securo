@@ -32,12 +32,17 @@ from app.api.reconciliation import router as reconciliation_router
 from app.api.rules import router as rules_router
 from app.api.assets import router as assets_router
 from app.api.asset_groups import router as asset_groups_router
+from app.api.asset_classes import router as asset_classes_router
+from app.api.asset_incomes import router as asset_incomes_router
+from app.api.asset_split_suggestions import router as asset_split_suggestions_router
+from app.api.price_history import router as price_history_router
 from app.api.collections import router as collections_router
 from app.api.reports import router as reports_router
 from app.api.search import router as search_router
 from app.api.setup import router as setup_router
 from app.api.currencies import router as currencies_router
 from app.api.export import router as export_router
+from app.api.financial_months import router as financial_months_router
 from app.api.fx_rates import router as fx_rates_router
 from app.api.attachments import router as attachments_router
 from app.api.fiscal import router as fiscal_router
@@ -69,10 +74,12 @@ from app.api.admin import router as admin_router, check_registration_enabled
 from app.core.auth import SESSION_TOKEN_HEADER, fastapi_users
 from app.core.auth_policy import require_local_auth_enabled
 from app.core.config import get_settings
+from app.core.nul_guard import NulGuardMiddleware
 from app.core.rate_limit import login_rate_limit, register_rate_limit, password_reset_rate_limit
 from app.core import redis as redis_client
 from app.core.redis import close_redis
 from app.schemas.user import UserCreate, UserRead, UserUpdate
+from app.services.financial_month import MonthOutOfRange
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -292,6 +299,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Text holding U+0000 is refused before any route runs; Postgres would fail
+# on it with a 500. Added before CORS, so CORS stays outermost and the 422
+# still carries its headers.
+app.add_middleware(NulGuardMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_url],
@@ -300,7 +311,8 @@ app.add_middleware(
     allow_headers=["*"],
     # A frontend on another origin reads the session handed back after a
     # password change (ADR 0063).
-    expose_headers=[SESSION_TOKEN_HEADER],
+    # `X-Files-Missing` says what an archive of fiscal documents left out.
+    expose_headers=[SESSION_TOKEN_HEADER, "X-Files-Missing"],
 )
 
 
@@ -309,6 +321,11 @@ app.add_middleware(
 # request, so it answers 503 with a sentence that says so, and the client knows
 # to retry. Without this it surfaced as a 500 carrying "QueuePool limit of size
 # 5 overflow 10 reached" (issue #1901).
+@app.exception_handler(MonthOutOfRange)
+async def month_out_of_range(request: Request, exc: MonthOutOfRange) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
 @app.exception_handler(PoolTimeoutError)
 async def database_pool_exhausted(request: Request, exc: PoolTimeoutError) -> JSONResponse:
     logger.warning("Database pool exhausted on %s %s: %s", request.method, request.url.path, exc)
@@ -397,8 +414,13 @@ app.include_router(budgets_router)
 
 app.include_router(goals_router)
 app.include_router(groups_router)
+# Before assets_router: its GET /{asset_id} would take /split-suggestions.
+app.include_router(asset_split_suggestions_router)
 app.include_router(assets_router)
 app.include_router(asset_groups_router)
+app.include_router(asset_classes_router)
+app.include_router(asset_incomes_router)
+app.include_router(price_history_router)
 app.include_router(collections_router)
 app.include_router(dashboard_router)
 app.include_router(reports_router)
@@ -406,6 +428,7 @@ app.include_router(search_router)
 app.include_router(setup_router)
 app.include_router(currencies_router)
 app.include_router(timezones_router)
+app.include_router(financial_months_router)
 app.include_router(fx_rates_router)
 app.include_router(export_router)
 app.include_router(backups_router)
@@ -439,6 +462,14 @@ if settings.pluggy_webhook_enabled:
     from app.api.webhooks import router as webhooks_router
 
     app.include_router(webhooks_router)
+
+# Fiscal documents issued from invoices (ADR 0109).
+if settings.fiscal_documents_enabled:
+    from app.api.fiscal_documents import router as fiscal_documents_router
+
+    app.include_router(fiscal_documents_router)
+
+
 
 
 # Optional agents/MCP/LLM module — fully gated by AGENTS_ENABLED so users

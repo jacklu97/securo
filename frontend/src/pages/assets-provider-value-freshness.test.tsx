@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
 vi.mock('@/lib/api', () => api)
 vi.mock('@/hooks/use-display-locale', () => ({
   useDisplayLocale: () => 'en-US',
+  useDisplayLocaleSettled: () => true,
   useDateLocale: () => 'en-US',
 }))
 vi.mock('@/hooks/use-privacy-mode', () => ({
@@ -126,6 +127,16 @@ describe('Assets provider value freshness badge', () => {
     renderWithProviders(<AssetsPage />)
 
     expect(await screen.findByText('Frozen CDB')).toBeVisible()
+    expectNoStaleWarning()
+  })
+
+  it('says a withdrawal is not confirmed from the first day, in place of the stale date', async () => {
+    api.assets.list.mockResolvedValue([
+      syncedAsset({ provider_value_date: daysAgoInUtc(10), unconfirmed_withdrawal: true }),
+    ])
+    renderWithProviders(<AssetsPage />)
+
+    expect(await screen.findByText(t('assets.unconfirmedWithdrawal.badge'))).toBeVisible()
     expectNoStaleWarning()
   })
 

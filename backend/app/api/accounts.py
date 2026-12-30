@@ -9,12 +9,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.reports import _add_years
 from app.core.app_clock import app_today
 from app.core.database import get_async_session
+from app.core.money import MoneyOutOfRange
 from app.core.workspace_context import (
     WorkspaceContext,
     current_workspace,
     current_writable_workspace,
 )
 from app.schemas.account import (
+    AccountBalanceAdjustment,
+    AccountBalanceUpdate,
     AccountCreate,
     AccountCardRead,
     AccountCardsUpdate,
@@ -66,6 +69,9 @@ async def _convert_to_primary(session: AsyncSession, acc: dict, primary_currency
     if acc["open_bill_total"] is not None:
         bill = Decimal(str(acc["open_bill_total"])) * rate
         acc["open_bill_total_primary"] = float(bill.quantize(Decimal("0.01")))
+    if acc.get("line_open_bill_total") is not None:
+        line = Decimal(str(acc["line_open_bill_total"])) * rate
+        acc["line_open_bill_total_primary"] = float(line.quantize(Decimal("0.01")))
 
 
 @router.get("/linked-cards", response_model=list[AccountCardRead])
@@ -111,6 +117,15 @@ async def get_account_summary(
             ):
                 converted = Decimal(str(summary[field])) * rate
                 summary[f"{field}_primary"] = float(converted.quantize(Decimal("0.01")))
+            # The page shows projected_expenses - carried_credit: the credit is
+            # what the converted spending loses once the net is converted and
+            # rounded on its own, so the bill matches the converted balance to
+            # the cent (#2345).
+            net = account_service.cycle_bill_total(summary) * rate
+            summary["carried_credit_primary"] = float(
+                Decimal(str(summary["projected_expenses_primary"]))
+                - net.quantize(Decimal("0.01"))
+            )
 
     return summary
 
@@ -232,6 +247,26 @@ async def adjust_loan_balance(
     return result
 
 
+@router.post("/{account_id}/balance-adjustment", response_model=AccountBalanceAdjustment)
+async def adjust_account_balance(
+    account_id: uuid.UUID,
+    data: AccountBalanceUpdate,
+    ctx: WorkspaceContext = Depends(current_writable_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    try:
+        result = await account_service.adjust_account_balance(
+            session, account_id, ctx.workspace.id, ctx.user_id, data
+        )
+    except MoneyOutOfRange as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    if result is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    return result
+
+
 @router.get("/{account_id}/linked-cards", response_model=list[AccountCardRead])
 async def get_linked_cards(
     account_id: uuid.UUID,
@@ -346,6 +381,11 @@ async def reopen_account(
 ):
     try:
         account = await account_service.reopen_account(session, account_id, ctx.workspace.id)
+    except account_service.AccountConnectionBusyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "connection_busy", "message": str(exc)},
+        ) from exc
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     if not account:

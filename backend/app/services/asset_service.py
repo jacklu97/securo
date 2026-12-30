@@ -2,7 +2,7 @@ import logging
 from bisect import bisect_right
 from operator import itemgetter
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Iterable, Sequence
 from datetime import date, datetime, timezone, timedelta
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Optional, cast
@@ -23,14 +23,20 @@ from app.models.asset import (
     PROVIDER_SELL_DATE_METADATA_KEY,
     PROVIDER_VALUE_DATE_METADATA_KEY,
     PROVIDER_VALUE_METADATA_KEY,
+    RESERVE_ARCHIVED_BY_SYNC_METADATA_KEY,
+    RESERVE_KEPT_SALE_DATE_METADATA_KEY,
+    SALE_DISMISSED_METADATA_KEY,
+    UNCONFIRMED_WITHDRAWAL_METADATA_KEY,
     Asset,
 )
 from app.models.asset_transaction import AssetTransaction
-from app.models.asset_value import AssetValue
+from app.models.asset_value import MARKET_HISTORY_SOURCE, AssetValue, reported_values
 from app.models.user import User
 from app.models.workspace import Workspace
 from app.core.config import get_settings
 from app.providers.market_price import (
+    DailyCloses,
+    LatestClose,
     MarketPriceProvider,
     MarketPriceRateLimitedError,
     get_market_price_provider,
@@ -44,7 +50,9 @@ from app.schemas.asset import (
     AssetValueRead,
     MarketSymbolMatch,
 )
+from app.services.loan_schedule import add_months
 from app.services.ordering import place_in_order
+from app.services import asset_split_detection
 from app.services.asset_group_service import ensure_group_in_workspace
 from app.services.fx_rate_service import (
     DatedRateBook,
@@ -60,6 +68,27 @@ from app.services.workspace_status_service import hold_active, in_active_workspa
 logger = logging.getLogger(__name__)
 
 ValueRecord = tuple[date, Decimal, Optional[Decimal]]  # (date, amount, price_per_share)
+
+# Values filled in from a market symbol's closes (ADR 0080). Each is a price
+# observation: wherever a holding is valued from its ledger, its day is worth
+# the shares the replay holds × that price, and its stored amount is only what
+# it was worth when filled in. It never changes how other values are read.
+# `MARKET_HISTORY_SOURCE` and `reported_values()` live with the model, so
+# every reader of AssetValue can filter on them.
+
+
+def reported_dates(rows: Iterable[Any], *, date_at: int, source_at: int, key_at: Optional[int] = None) -> set:
+    """The (key, date) or date of every reported value among ``rows``.
+
+    A day has one meaning: a value someone reported on it supersedes a market
+    price filled in for it, however the two were written. Readers drop a
+    filled-in row on any of these days.
+    """
+    return {
+        (row[key_at], row[date_at]) if key_at is not None else row[date_at]
+        for row in rows
+        if row[source_at] != MARKET_HISTORY_SOURCE
+    }
 TxRecord = tuple[date, str, Decimal, Optional[Decimal]]  # (date, kind, quantity, price_per_share)
 GrossValueRecord = tuple[date, Decimal, Optional[Decimal]]  # (date, net, gross)
 SplitRecord = tuple[date, int, int, bool]  # (date, old_units, new_units, legacy_precision)
@@ -195,6 +224,26 @@ def _provider_value_date(
         return None
 
 
+def withdrawal_unconfirmed(asset: Asset) -> bool:
+    """Whether the provider reported this holding withdrawn with no proof of a sale."""
+    return bool((asset.external_metadata or {}).get(UNCONFIRMED_WITHDRAWAL_METADATA_KEY))
+
+
+def _sale_told_by_person(asset: Asset, *, is_ledger: bool) -> bool:
+    """Whether a synced holding's sale date came from the person.
+
+    Not from the sync, which leaves its own mark, nor from the ledger, which
+    leaves no units or cost in a position it sold out.
+    """
+    if asset.connection_id is None or asset.sell_date is None:
+        return False
+    if (asset.external_metadata or {}).get(
+        PROVIDER_SELL_DATE_METADATA_KEY
+    ) == asset.sell_date.isoformat():
+        return False
+    return not is_ledger or bool(asset.units and asset.purchase_price is not None)
+
+
 def _asset_to_read(
     asset: Asset,
     latest_value: Optional[AssetValue],
@@ -221,6 +270,7 @@ def _asset_to_read(
         id=asset.id,
         user_id=asset.user_id,
         name=asset.name,
+        display_name=asset.display_name,
         type=asset.type,
         currency=asset.currency,
         units=float(asset.units) if asset.units is not None else None,
@@ -245,12 +295,19 @@ def _asset_to_read(
         isin=asset.isin,
         maturity_date=asset.maturity_date,
         group_id=asset.group_id,
+        asset_class_id=asset.asset_class_id,
+        asset_class_source=asset.asset_class_source,
         ticker=asset.ticker,
         ticker_exchange=asset.ticker_exchange,
         last_price=float(asset.last_price) if asset.last_price is not None else None,
         last_price_at=asset.last_price_at,
         logo_url=asset.logo_url,
         provider_value_date=_provider_value_date(asset, latest_value),
+        unconfirmed_withdrawal=(
+            withdrawal_unconfirmed(asset) and asset.sell_date is None and not asset.is_archived
+        ),
+        sale_can_be_undone=not asset.is_archived
+        and _sale_told_by_person(asset, is_ledger=is_ledger or transaction_count > 0),
         average_price=float(asset.average_price) if asset.average_price is not None else None,
         total_invested=total_invested,
         realized_gain=float(asset.realized_gain) if asset.realized_gain is not None else None,
@@ -273,7 +330,9 @@ async def _get_value_as_of(
     """Get the most recent AssetValue for an asset on or before as_of_date."""
     result = await session.execute(
         select(AssetValue)
-        .where(AssetValue.asset_id == asset_id, AssetValue.date <= as_of_date)
+        # What the holding was reported worth: a filled-in market price is
+        # no report, and only a ledger can value it.
+        .where(AssetValue.asset_id == asset_id, AssetValue.date <= as_of_date, reported_values())
         .order_by(desc(AssetValue.date), desc(AssetValue.id))
         .limit(1)
     )
@@ -309,7 +368,17 @@ def is_historical_seed(
     redemption, so the placeholder is recognised by being the first stored
     point, dated on the purchase date, not by its amount. Only used for
     holdings with a trade ledger, which values that period exactly instead.
+    Only a connection writes that placeholder, so the check is the
+    connection: an asset created in the app (any market-priced source,
+    including Tesouro Direto) keeps its real purchase-day quote even when
+    the purchase happened the same day at a different entered cost.
     """
+    if (
+        asset.connection_id is None
+        and asset.valuation_method == "market_price"
+        and asset.purchase_date == point_date
+    ):
+        return False
     return (
         asset.source != "manual"
         and is_first_point
@@ -320,32 +389,36 @@ def is_historical_seed(
 
 def build_synced_ledger_series(
     snapshots: list[tuple[date, float]],
-    txs: list[TxRecord],
+    txs: Sequence[TxRecord],
+    prices: Sequence[tuple[date, Decimal]] = (),
+    splits: Sequence[SplitRecord] = (),
 ) -> list[tuple[date, float]]:
     """Value a synced holding from its trades until the provider reports it.
 
     ``snapshots`` are the provider's own valuations (placeholders removed).
-    Before the first one, the position is valued as quantity held × the price
-    of its latest trade, so each buy and sell shows up on its own date at what
-    was actually paid or received. From the first snapshot on, the provider's
-    valuation is authoritative. Trades on the same day replay in the order
-    given (the sort is stable), so pass them in the order they were recorded.
+    Before the first one, the holding is the ledger replayed like a market-priced
+    one (`build_market_value_series`): shares held each day, splits included, ×
+    the market's price from ``prices`` (values filled in from market history)
+    once one is known, else the price of the latest trade, so each buy and sell
+    shows up on its own date at what was actually paid or received. From the
+    first snapshot on, the provider's valuation is authoritative. Trades on the
+    same day replay in the order given, so pass them in the order they were
+    recorded.
     """
     first_snapshot = snapshots[0][0] if snapshots else None
-    out: list[tuple[date, float]] = []
-    qty = Decimal("0")
-    for d, kind, q, p in sorted(txs, key=lambda t: t[0]):
-        if first_snapshot is not None and d >= first_snapshot:
-            break
-        qty += q if kind == "buy" else -q
-        if p is None:
-            continue
-        value = float(max(qty, Decimal("0")) * p)
-        if out and out[-1][0] == d:
-            out[-1] = (d, value)
-        else:
-            out.append((d, value))
-    return out + snapshots
+
+    def before(day: date) -> bool:
+        return first_snapshot is None or day < first_snapshot
+
+    observed: list[ValueRecord] = [(d, Decimal(0), p) for d, p in prices if before(d)]
+    replayed = build_market_value_series(
+        observed,
+        [tx for tx in txs if before(tx[0])],
+        [split for split in splits if before(split[0])],
+        has_ledger=True,
+        price_only_dates={d for d, _, _ in observed},
+    )
+    return replayed + snapshots
 
 
 def _normalize_symbol_text(value: Optional[str]) -> str:
@@ -427,11 +500,12 @@ def rank_symbol_matches(
 
 
 def build_market_value_series(
-    value_rows: list[ValueRecord],
-    txs: list[TxRecord],
+    value_rows: Sequence[ValueRecord],
+    txs: Sequence[TxRecord],
     splits: Sequence[SplitRecord] = (),
     has_ledger: bool = False,
     keep_stored_amounts: bool = False,
+    price_only_dates: Collection[date] = frozenset(),
 ) -> list[tuple[date, float]]:
     """Rebuild a market-priced holding's value series from the ledger.
 
@@ -469,6 +543,11 @@ def build_market_value_series(
     its unit price × units, e.g. a net balance against a quote), so the chart
     agrees with the holding's current value; only the trade dates in between
     are replayed. Its price still carries forward to those dates.
+
+    `price_only_dates` are stored points that only observe a price (values
+    filled in from market history): they are valued from the replay like a
+    trade date, never from their stored amount, and only while shares are
+    held, since a filled-in day says nothing about a day nothing was held.
     """
     if not txs and not has_ledger:
         return [(d, float(amount)) for d, amount, _ in value_rows]
@@ -515,13 +594,17 @@ def build_market_value_series(
             # Once market prices begin they take over and carry forward.
             last_price = tx_price[d]
 
-        if d in value_by_date and (price is None or keep_stored_amounts):
+        if d in price_only_dates and d not in tx_delta:
+            if price is not None and held > 0:
+                out.append((d, float(price * held)))
+        elif d in value_by_date and (price is None or (keep_stored_amounts and d not in price_only_dates)):
             # A stored point with no per-share price, or the provider's own figure.
             out.append((d, float(amount)))
         elif last_price is not None:
             out.append((d, float(last_price * held)))
-        else:
+        elif d in value_by_date:
             out.append((d, float(amount)))
+        # A trade day with no price known yet has no value to show.
     return out
 
 
@@ -602,22 +685,27 @@ def _same_units(a: Decimal, b: Decimal, largest_lot: Decimal) -> bool:
     return abs(a - b) <= max(Decimal("0.0001"), largest_lot * Decimal("0.000001"))
 
 
+def _ledger_units(ledger: Sequence[LedgerRecord], on: Optional[date] = None) -> Decimal:
+    """Units the ledger, replayed, holds at the end of ``on`` (of all of it when left out)."""
+    held = Decimal("0")
+    # A split lands before that day's trades, as in build_market_value_series.
+    for d, kind, qty, old_units, new_units, legacy in sorted(ledger, key=lambda r: (r[0], r[1] != "split")):
+        if on is not None and d > on:
+            break
+        if kind == "split":
+            held = split_units(held, old_units, new_units, legacy_precision=legacy)
+        else:
+            held += Decimal(str(qty)) if kind == "buy" else -Decimal(str(qty))
+    return held
+
+
 def _ledger_adds_up(asset: Asset, ledger: Sequence[LedgerRecord]) -> bool:
     """Whether the asset's whole ledger, replayed, ends at the units it holds."""
     if not ledger or asset.units is None:
         return True
     units = Decimal(str(asset.units))
-    held = Decimal("0")
-    largest = abs(units)
-    # A split lands before that day's trades, as in build_market_value_series.
-    for _, kind, qty, old_units, new_units, legacy in sorted(ledger, key=lambda r: (r[0], r[1] != "split")):
-        if kind == "split":
-            held = split_units(held, old_units, new_units, legacy_precision=legacy)
-            continue
-        lot = Decimal(str(qty))
-        held += lot if kind == "buy" else -lot
-        largest = max(largest, lot)
-    return _same_units(held, units, largest)
+    largest = max([abs(units), *(Decimal(str(qty)) for _, kind, qty, *_ in ledger if kind != "split")])
+    return _same_units(_ledger_units(ledger), units, largest)
 
 
 def _ledger_valued(
@@ -655,6 +743,54 @@ def _ledger_valued(
     targets = [units] if not by_hand else [units, units - by_hand]
     largest = max(abs(units), largest_lot)
     return any(_same_units(net, target, largest) for target in targets)
+
+
+def filled_prices_count(
+    asset: Asset,
+    provider_units: Optional[tuple[Decimal, Decimal, Optional[Decimal]]],
+    ledger: Sequence[LedgerRecord],
+) -> bool:
+    """Whether market prices filled in for the holding count (ADR 0080).
+
+    ``ledger`` is every trade the holding is replayed from (a synced
+    holding's own provider's, every one for the rest), splits included.
+    They count while the holding is valued from that ledger (_ledger_valued)
+    and it has a trade: only a ledger says how many shares were held on a
+    filled-in day, so when that stops being true (the trades deleted, the
+    connection removed, units the trades no longer explain) its filled-in
+    values count nowhere, in every reader at once. Every reader asks this,
+    and the fill offers a gap only when it holds.
+    """
+    if not any(kind != "split" for _, kind, *_ in ledger):
+        return False
+    return _ledger_valued(asset, provider_units, ledger)
+
+
+async def filled_prices_counted(session: AsyncSession, assets: Sequence[Asset]) -> set[uuid.UUID]:
+    """The holdings among ``assets`` whose filled-in prices count now."""
+    if not assets:
+        return set()
+    rows = await session.execute(
+        select(
+            AssetTransaction.asset_id, AssetTransaction.date, AssetTransaction.kind, AssetTransaction.quantity,
+            AssetTransaction.old_units, AssetTransaction.new_units, AssetTransaction.legacy_quantity_precision,
+            AssetTransaction.source,
+        )
+        .where(AssetTransaction.asset_id.in_([a.id for a in assets]))
+    )
+    provider_rows: dict[uuid.UUID, list[tuple[str, Any, Optional[str]]]] = {}
+    ledgers: dict[uuid.UUID, list[LedgerRecord]] = {}
+    by_id = {a.id: a for a in assets}
+    for aid, d, kind, qty, old_units, new_units, legacy, source in rows.all():
+        provider_rows.setdefault(aid, []).append((kind, qty, source))
+        owner = by_id[aid]
+        if not _replays_provider_ledger(owner) or source == owner.source:
+            ledgers.setdefault(aid, []).append((d, kind, qty, old_units, new_units, bool(legacy)))
+    return {
+        asset.id
+        for asset in assets
+        if filled_prices_count(asset, _provider_units(asset, provider_rows.get(asset.id, [])), ledgers.get(asset.id, []))
+    }
 
 
 def _provider_units(asset: Asset, rows) -> Optional[tuple[Decimal, Decimal, Optional[Decimal]]]:
@@ -699,6 +835,7 @@ async def _load_asset_native_values(
             AssetValue.amount,
             AssetValue.price,
             AssetValue.gross_amount,
+            AssetValue.source,
         )
         .where(AssetValue.asset_id.in_(asset_ids))
         .order_by(AssetValue.asset_id, AssetValue.date, AssetValue.id)
@@ -710,14 +847,28 @@ async def _load_asset_native_values(
     rows = (await session.execute(q)).all()
     raw: dict[str, list[ValueRecord]] = {str(a.id): [] for a in assets}
     gross_raw: dict[str, list[GrossValueRecord]] = {str(a.id): [] for a in assets}
+    # Values filled in from market history: prices, kept apart wherever the
+    # ledger values the holding, and never counted when the placeholder is
+    # recognized as the first of the holding's own values.
+    market_prices: dict[str, list[tuple[date, Decimal]]] = {str(a.id): [] for a in assets}
+    filled_dates: dict[str, set[date]] = {str(a.id): set() for a in assets}
     value_counts: dict[str, int] = {}
-    for asset_id, d, amt, price, gross_amount in rows:
-        aid = str(asset_id)
-        value_counts[aid] = value_counts.get(aid, 0) + 1
+    reported_on = reported_dates(rows, date_at=1, source_at=5, key_at=0)
+    for aid, d, amt, price, gross_amount, source in rows:
+        filled = source == MARKET_HISTORY_SOURCE
+        if filled and (aid, d) in reported_on:
+            continue
+        if not filled:
+            value_counts[str(aid)] = value_counts.get(str(aid), 0) + 1
         if up_to_date is not None and d > up_to_date:
             continue
-        raw[aid].append((d, amt, price))
-        gross_raw[aid].append((d, amt, gross_amount))
+        raw[str(aid)].append((d, amt, price))
+        if filled:
+            if price is not None:
+                market_prices[str(aid)].append((d, Decimal(str(price))))
+            filled_dates[str(aid)].add(d)
+        else:
+            gross_raw[str(aid)].append((d, amt, gross_amount))
 
     # Bulk-load the ledger (one query): market-priced holdings are valued
     # from it, synced holdings use it before their first provider snapshot.
@@ -728,8 +879,8 @@ async def _load_asset_native_values(
     ledger_ids: set[str] = set()
     by_id = {str(a.id): a for a in assets}
     provider_rows: dict[str, list[tuple[str, Any, Optional[str]]]] = {}
-    # The whole ledger of each market-priced holding a connection syncs.
-    linked_ledgers: dict[str, list[LedgerRecord]] = {}
+    # The whole ledger each holding is replayed from, before the cutoff.
+    ledgers: dict[str, list[LedgerRecord]] = {}
     if asset_ids:
         tq = select(
             AssetTransaction.asset_id, AssetTransaction.date,
@@ -748,8 +899,7 @@ async def _load_asset_native_values(
                 provider_rows.setdefault(str(aid), []).append((kind, qty, source))
                 if source != owner.source:
                     continue
-            elif owner.connection_id is not None:
-                linked_ledgers.setdefault(str(aid), []).append((d, kind, qty, old_units, new_units, legacy))
+            ledgers.setdefault(str(aid), []).append((d, kind, qty, old_units, new_units, legacy))
             if kind != "split":
                 ledger_ids.add(str(aid))
             if up_to_date is not None and d > up_to_date:
@@ -776,16 +926,36 @@ async def _load_asset_native_values(
         by_connection = not use_gross and (
             _replays_provider_ledger(asset) or (market_priced and asset.connection_id is not None)
         )
+        provider_units = _provider_units(asset, provider_rows.get(aid, []))
+        if not filled_prices_count(asset, provider_units, ledgers.get(aid, [])):
+            # Not valued from its ledger now: a price filled in for a day says
+            # nothing about how much was held then.
+            raw[aid] = [row for row in raw[aid] if row[0] not in filled_dates[aid]]
+            market_prices[aid] = []
         if (market_priced and not by_connection) or (
-            by_connection
-            and _ledger_valued(
-                asset, _provider_units(asset, provider_rows.get(aid, [])), linked_ledgers.get(aid, [])
-            )
+            by_connection and _ledger_valued(asset, provider_units, ledgers.get(aid, []))
         ):
+            market_rows = raw[aid]
+            if asset.source != "manual" and txs_by_aid.get(aid):
+                # A connected market-priced holding also receives Pluggy's
+                # purchase-date placeholder. It is a cost seed, not an observed
+                # valuation; counting it beside the full trade ledger creates a
+                # fake jump on the first day of performance history.
+                market_rows = [
+                    row
+                    for index, row in enumerate(market_rows)
+                    if not is_historical_seed(
+                        asset,
+                        row[0],
+                        index == 0,
+                        index < value_counts.get(aid, 0) - 1,
+                    )
+                ]
             values_map[aid] = build_market_value_series(
-                raw[aid], txs_by_aid.get(aid, []), splits_by_aid.get(aid, []),
+                market_rows, txs_by_aid.get(aid, []), splits_by_aid.get(aid, []),
                 has_ledger=aid in ledger_ids,
                 keep_stored_amounts=_replays_provider_ledger(asset),
+                price_only_dates={d for d, _ in market_prices[aid]},
             )
             continue
         gross_rows = gross_raw[aid]
@@ -796,14 +966,16 @@ async def _load_asset_native_values(
             gross_rows = [
                 row
                 for index, row in enumerate(gross_rows)
-                if not is_historical_seed(asset, row[0], index == 0, index < value_counts[aid] - 1)
+                if not is_historical_seed(asset, row[0], index == 0, index < value_counts.get(aid, 0) - 1)
             ]
         if use_gross:
             series = estimate_gross_value_series(gross_rows)
         else:
             series = [(d, float(amt)) for d, amt, _ in gross_rows]
         if aid in synced_ledger_ids:
-            series = build_synced_ledger_series(series, txs_by_aid[aid])
+            series = build_synced_ledger_series(
+                series, txs_by_aid[aid], market_prices[aid], splits_by_aid.get(aid, [])
+            )
         values_map[aid] = series
 
     for asset in assets:
@@ -814,7 +986,6 @@ async def _load_asset_native_values(
         if asset.purchase_price is not None and asset.purchase_date is not None:
             if not vals or asset.purchase_date < vals[0][0]:
                 vals.insert(0, (asset.purchase_date, float(asset.purchase_price)))
-
     return values_map
 
 
@@ -877,6 +1048,7 @@ async def get_assets(
         count = await _get_value_count(session, asset.id)
         reads.append(_asset_to_read(asset, latest, count, tx_counts.get(asset.id, 0)))
     await _fill_sale_results(session, workspace_id, assets, reads)
+    await _fill_payouts(session, workspace_id, assets, reads)
     return reads
 
 
@@ -912,7 +1084,8 @@ async def _fill_sale_results(
 
     A ledger-backed holding is read from its transactions (one query for all
     of them), whether the position closed or a sale left units behind. One
-    sold by hand is read from its purchase and sell prices.
+    sold by hand is read from its purchase and sell prices. A sale the person
+    confirmed on units the ledger still holds (ADR 0106) adds the two up.
     """
     # Local import: asset_transaction_service imports this module.
     from app.services import asset_transaction_service
@@ -954,13 +1127,22 @@ async def _fill_sale_results(
             position = asset_transaction_service.closed_position(
                 by_asset.get(asset.id, []), asset.realized_gain
             )
-            if position is None:
+            if position is not None:
+                read.average_buy_price = float(position["average_buy_price"])
+                read.average_sell_price = float(position["average_sell_price"])
+                read.sold_cost = float(position["sold_cost"])
+                read.sale_proceeds = float(position["sale_proceeds"])
+            if asset.average_price is None or not is_sold(asset, today):
                 continue
-            read.average_buy_price = float(position["average_buy_price"])
-            read.average_sell_price = float(position["average_sell_price"])
-            read.sold_cost = float(position["sold_cost"])
-            read.sale_proceeds = float(position["sale_proceeds"])
-            continue
+            if position is not None:
+                _add_confirmed_sale(asset, read, position)
+                continue
+            # The ledger's gain of zero says only that it knows of no sale.
+            read.realized_gain = (
+                float(asset.sell_price - asset.purchase_price)
+                if asset.sell_price is not None and asset.purchase_price is not None
+                else None
+            )
         if not is_sold(asset, today):
             continue
         cost, proceeds = asset.purchase_price, asset.sell_price
@@ -975,6 +1157,69 @@ async def _fill_sale_results(
                 read.average_sell_price = float(
                     (proceeds / asset.units).quantize(price_quantum, rounding=ROUND_HALF_UP)
                 )
+
+
+def _add_confirmed_sale(asset: Asset, read: AssetRead, position: dict[str, Decimal]) -> None:
+    """Add the sale of the units still in the ledger to the sales it records.
+
+    Without an amount there is nothing to add, and the recorded sales stand.
+    """
+    cost, proceeds = asset.purchase_price, asset.sell_price
+    if cost is None or proceeds is None or not asset.units:
+        return
+    price_quantum = Decimal(1).scaleb(-ASSET_PRICE_DECIMALS)
+    sold = position["sold_units"]
+    units = sold + asset.units
+
+    def average(recorded: Decimal, added: Decimal) -> float:
+        total = recorded * sold + added
+        return float((total / units).quantize(price_quantum, rounding=ROUND_HALF_UP))
+
+    read.average_buy_price = average(position["average_buy_price"], cost)
+    read.average_sell_price = average(position["average_sell_price"], proceeds)
+    read.sold_cost = float(position["sold_cost"] + cost)
+    read.sale_proceeds = float(position["sale_proceeds"] + proceeds)
+    read.realized_gain = float(
+        position["sale_proceeds"] - position["sold_cost"] + proceeds - cost
+    )
+
+
+async def _fill_payouts(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    assets: list[Asset],
+    reads: list[AssetRead],
+) -> None:
+    """Fill what the holdings paid out and their yield on cost in place."""
+    # Local import: asset_income_service reaches back to this module.
+    from app.services import asset_income_service
+
+    figures = await asset_income_service.payout_figures(session, workspace_id, assets)
+    if not figures:
+        return
+    # A year's income came from units sold since too, so it has no fair
+    # comparison with the cost of the ones left.
+    sold_some = set(
+        await session.scalars(
+            select(AssetTransaction.asset_id).where(
+                AssetTransaction.asset_id.in_(figures),
+                AssetTransaction.kind == "sell",
+                AssetTransaction.date > add_months(app_today(), -12),
+            )
+        )
+    )
+    for asset, read in zip(assets, reads):
+        if asset.id not in figures:
+            continue
+        total, last_year = figures[asset.id]
+        read.payout_total = float(total) if total else None
+        if (
+            last_year
+            and not read.is_sold
+            and asset.id not in sold_some
+            and asset.purchase_price
+        ):
+            read.yield_on_cost = float(last_year / asset.purchase_price * 100)
 
 
 async def stamp_primary_values(
@@ -1043,6 +1288,7 @@ async def get_asset(
     )
     read = _asset_to_read(asset, latest, count, tx_count or 0)
     await _fill_sale_results(session, workspace_id, [asset], [read])
+    await _fill_payouts(session, workspace_id, [asset], [read])
     return read
 
 
@@ -1055,7 +1301,10 @@ async def create_asset(
     market_provider: Optional[MarketPriceProvider] = None,
 ) -> AssetRead:
     """Create an asset, optionally with an initial value."""
+    from app.services.asset_class_service import ensure_class_in_workspace
+
     await ensure_group_in_workspace(session, data.group_id, workspace_id)
+    await ensure_class_in_workspace(session, data.asset_class_id, workspace_id)
     # Market-priced path: fetch a live quote first so we can derive currency
     # and the initial value from the ticker. Validate up-front rather than
     # half-creating an asset and failing on a 5xx from Yahoo.
@@ -1102,6 +1351,7 @@ async def create_asset(
         user_id=user_id,
         workspace_id=workspace_id,
         name=data.name,
+        display_name=data.display_name,
         type=data.type,
         # For market_price, the quote's currency is authoritative — a user
         # entering PETR4.SA from an English-language form shouldn't end up
@@ -1121,10 +1371,15 @@ async def create_asset(
         is_archived=data.is_archived,
         position=data.position,
         group_id=data.group_id,
+        asset_class_id=data.asset_class_id,
+        asset_class_source=(
+            "manual" if "asset_class_id" in data.model_fields_set else None
+        ),
         ticker=data.ticker.upper() if data.ticker else None,
         ticker_exchange=data.ticker_exchange or (quote.exchange if quote else None),
         last_price=Decimal(str(quote.price)) if quote else None,
         last_price_at=datetime.now(timezone.utc) if quote else None,
+        last_price_on=quote.units_on if quote else None,
         logo_url=quote.logo_url if quote else None,
         external_id=data.external_id,
         source=source,
@@ -1457,6 +1712,13 @@ async def update_asset(
         if update_data["group_id"] != asset.group_id:
             # Its place belonged to the old wallet: unplaced, it goes to the end.
             update_data.setdefault("position", 0)
+    if "asset_class_id" in update_data:
+        from app.services.asset_class_service import ensure_class_in_workspace
+
+        await ensure_class_in_workspace(
+            session, update_data["asset_class_id"], workspace_id
+        )
+        update_data["asset_class_source"] = "manual"
 
     tx_count = await session.scalar(
         select(func.count())
@@ -1472,8 +1734,17 @@ async def update_asset(
     # basis is lost and the holding looks like it has no buys (issue #965).
     is_ledger = asset.average_price is not None or tx_count > 0
     if is_ledger:
+        # The sale of a holding the provider withdrew without a record of it is
+        # the person's to tell, and to take back: its ledger knows of none
+        # (ADR 0106).
+        sale_fields = (
+            ("sell_date", "sell_price")
+            if withdrawal_unconfirmed(asset) or _sale_told_by_person(asset, is_ledger=True)
+            else ()
+        )
         for key in _LEDGER_DERIVED_FIELDS:
-            update_data.pop(key, None)
+            if key not in sale_fields:
+                update_data.pop(key, None)
 
     date_changed = (
         ("purchase_date" in update_data and update_data["purchase_date"] != asset.purchase_date)
@@ -1484,9 +1755,53 @@ async def update_asset(
     # when it archived the holding goes too, a date the user entered stays.
     restoring = update_data.get("is_archived") is False and asset.is_archived
     synced_sell_date = (asset.external_metadata or {}).get(PROVIDER_SELL_DATE_METADATA_KEY)
+    # A sale date the user changes is the user's from then on, even set back
+    # to the day the sync had chosen. The edit form sends the date with every
+    # save, so only a changed value counts.
+    sell_date_changed = (
+        "sell_date" in update_data and update_data["sell_date"] != asset.sell_date
+    )
+
+    if "ticker" in update_data and update_data["ticker"] != asset.ticker:
+        # The day is the previous symbol's price's.
+        asset.last_price_on = None
 
     for key, value in update_data.items():
         setattr(asset, key, value)
+    # The user decided: after an archive or restore a reserve asset the sync
+    # had archived is no longer the sync's to restore, and a changed sale
+    # date is no longer the sync's to clear (ADR 0093).
+    metadata = asset.external_metadata or {}
+    sync_keys: tuple[str, ...] = ()
+    if "is_archived" in update_data:
+        sync_keys = (RESERVE_ARCHIVED_BY_SYNC_METADATA_KEY, RESERVE_KEPT_SALE_DATE_METADATA_KEY)
+    if sell_date_changed:
+        # Changed or cleared, the date is the user's, and so is the archive:
+        # the sync no longer dates or restores the asset.
+        sync_keys += (
+            PROVIDER_SELL_DATE_METADATA_KEY,
+            RESERVE_KEPT_SALE_DATE_METADATA_KEY,
+            RESERVE_ARCHIVED_BY_SYNC_METADATA_KEY,
+        )
+    if any(k in metadata for k in sync_keys):
+        asset.external_metadata = {
+            k: v for k, v in metadata.items() if k not in sync_keys
+        } or None
+    if (
+        sell_date_changed
+        and asset.sell_date is None
+        and (
+            asset.connection_id is not None
+            or withdrawal_unconfirmed(asset)
+            or str(metadata.get("status") or "").upper() == "TOTAL_WITHDRAWAL"
+        )
+    ):
+        # Also while the bank reports it active: the same trades would
+        # otherwise prove the sale again on the next withdrawn report.
+        asset.external_metadata = {
+            **(asset.external_metadata or {}),
+            SALE_DISMISSED_METADATA_KEY: True,
+        }
 
     if (
         restoring
@@ -1575,9 +1890,7 @@ async def update_asset(
 
     await session.commit()
     await session.refresh(asset)
-    latest = await _get_latest_value(session, asset.id)
-    count = await _get_value_count(session, asset.id)
-    return _asset_to_read(asset, latest, count, tx_count)
+    return await get_asset(session, asset.id, workspace_id)
 
 
 async def delete_asset(
@@ -1618,7 +1931,26 @@ async def get_asset_values(
         .order_by(desc(AssetValue.date), desc(AssetValue.id))
     )
     values = result.scalars().all()
-    return [AssetValueRead.model_validate(v) for v in values]
+    reads = [AssetValueRead.model_validate(v) for v in values]
+    if any(v.source == MARKET_HISTORY_SOURCE for v in values):
+        # A filled-in value is a price: it is listed at what the holding's chart
+        # above makes of it that day, and only when the chart shows it (no
+        # shares held, a reported value on its day or a day before the
+        # purchase leave it out).
+        trend = await get_asset_value_trend(session, asset_id, workspace_id) or []
+        chart = {date.fromisoformat(point["date"]): point["amount"] for point in trend}
+        reported_on = {r.date for r in reads if r.source != MARKET_HISTORY_SOURCE}
+        kept = []
+        for read in reads:
+            if read.source == MARKET_HISTORY_SOURCE:
+                # Shown only where shares are held: a sale that closed the
+                # position keeps its point on the chart, not the filled-in row.
+                if not chart.get(read.date) or read.date in reported_on:
+                    continue
+                read = read.model_copy(update={"amount": chart[read.date]})
+            kept.append(read)
+        reads = kept
+    return reads
 
 
 async def add_asset_value(
@@ -1939,11 +2271,14 @@ async def get_asset_value_trend(
 
     rows = (
         await session.execute(
-            select(AssetValue.date, AssetValue.amount, AssetValue.price)
+            select(AssetValue.date, AssetValue.amount, AssetValue.price, AssetValue.source)
             .where(AssetValue.asset_id == asset_id)
             .order_by(AssetValue.date)
         )
     ).all()
+    reported_on = reported_dates(rows, date_at=0, source_at=3)
+    rows = [row for row in rows if row[3] != MARKET_HISTORY_SOURCE or row[0] not in reported_on]
+    price_only_dates = {d for d, _, _, source in rows if source == MARKET_HISTORY_SOURCE}
 
     txs = []
     if asset.valuation_method == "market_price" or asset.connection_id is not None:
@@ -1962,9 +2297,13 @@ async def get_asset_value_trend(
     if _replays_provider_ledger(asset):
         txs = [tx for tx in txs if tx[-1] == asset.source]
     ledger = [(d, k, q, old, new, legacy) for d, k, q, _, old, new, legacy, _ in txs]
+    if not filled_prices_count(asset, provider_units, ledger):
+        # Valued from stored amounts: a price filled in for a day says nothing
+        # about how much was held then.
+        rows = [row for row in rows if row[3] != MARKET_HISTORY_SOURCE]
     if _ledger_valued(asset, provider_units, ledger):
         series = build_market_value_series(
-            [(d, a, p) for d, a, p in rows],
+            [(d, a, p) for d, a, p, _ in rows],
             [
                 (d, k, Decimal(str(q)), Decimal(str(pr)) if pr is not None else None)
                 for d, k, q, pr, _, _, _, _ in txs
@@ -1972,10 +2311,11 @@ async def get_asset_value_trend(
             ],
             [(d, old, new, legacy) for d, k, _, _, old, new, legacy, _ in txs if k == "split"],
             keep_stored_amounts=_replays_provider_ledger(asset),
+            price_only_dates=price_only_dates,
         )
         return [{"date": d.isoformat(), "amount": v} for d, v in series]
 
-    return [{"date": d.isoformat(), "amount": float(a)} for d, a, _ in rows]
+    return [{"date": d.isoformat(), "amount": float(a)} for d, a, _, _ in rows]
 
 
 async def get_portfolio_trend(
@@ -2004,8 +2344,14 @@ async def get_portfolio_trend(
 
     `until` leaves out values dated after it, so a valuation or trade dated
     ahead does not draw a point past that day and the last row matches the
-    holdings' value on it. The chart passes today; the invested and
-    performance services leave it unset and still see entries dated ahead.
+    holdings' value on it. The chart passes today; the invested service
+    leaves it unset and still sees entries dated ahead.
+
+    It also ends on that day while any holding is still held, each at its last
+    known value and that day's exchange rate: a price is stored on the trading
+    day it is from (ADR 0104), so before a market opens and on closed days no
+    holding may have a value dated today. A portfolio valued on one day only
+    keeps that single point, since there is no period to draw or measure yet.
 
     `primary_currency` lets callers request a specific reporting currency.
     Otherwise `user_id` resolves the user's display currency, with the app
@@ -2076,6 +2422,7 @@ async def get_portfolio_trend(
         asset_meta.append({
             "id": aid,
             "name": asset.name,
+            "display_name": asset.display_name,
             "type": asset.type,
             "group_id": str(asset.group_id) if asset.group_id else None,
         })
@@ -2122,6 +2469,8 @@ async def get_portfolio_trend(
     if not all_dates:
         return {"assets": asset_meta, "trend": [], "total": 0.0}
 
+    if until is not None and len(all_dates) > 1 and any(vals and aid not in drop_on_by_aid for aid, vals in values_map.items()):
+        all_dates.add(until)
     sorted_dates = sorted(all_dates)
 
     # Build lookup: aid -> {date: value}
@@ -2297,19 +2646,232 @@ async def get_asset_values_at(
 # ============================================================================
 
 
+# How far back a price's own day may be and still be stored on it. Longer than
+# any market holiday: past it the symbol stopped trading (or the holding was
+# just linked to one that had), and its last price says nothing about the
+# values stored since.
+_CLOSE_DAY_REACH = timedelta(days=14)
+# One step of `asset_values.amount`: a smaller difference is rounding.
+_VALUE_STEP = Decimal("0.000001")
+
+
+def _is_older_close(asset: Asset, close: LatestClose) -> bool:
+    """Whether a price is from an earlier day than the one the holding has.
+
+    A source can drop a day it had already given. Such a price changes
+    nothing, and a move back to it is not a jump to look for a split in.
+
+    A close from before the market opened on a split's day counts as that day's
+    (`LatestClose.split_on`), but not over another price the day already has:
+    the two refreshes cache their prices apart, so one can still have it after
+    the other stored the day's own.
+    """
+    on, known_on = close.units_on, asset.last_price_on
+    if on is None or known_on is None:
+        return False
+    if on != known_on or close.split_on is None or asset.last_price is None:
+        return on < known_on
+    # The stored price is rounded, the source's is not.
+    return round(close.price, ASSET_PRICE_DECIMALS) != round(asset.last_price, ASSET_PRICE_DECIMALS)
+
+
 async def _apply_price_to_asset(
-    session: AsyncSession, asset: Asset, new_price: Decimal, *, value_date: date | None = None
+    session: AsyncSession,
+    asset: Asset,
+    new_price: Decimal,
+    *,
+    price_on: Optional[date] = None,
+    today: Optional[date] = None,
+    ledger: Sequence[LedgerRecord] = (),
 ) -> None:
-    """Update the cached price and upsert today's AssetValue.
+    """Update the cached price and store it on the trading day it is from (ADR 0104).
 
     Shared by the single-asset and batch refresh paths so both behave
-    identically: price + timestamp get stamped; today's value gets
+    identically: price + timestamp get stamped; the day's value gets
     inserted or overwritten so running the task multiple times per day
     doesn't pile up duplicate rows.
+
+    The caller leaves out a price older than the holding's (`_is_older_close`).
+
+    Three prices are stored as today's: one whose provider can't say its day
+    (`price_on` None), one from an exchange already on the next day, since
+    nothing is stored ahead of the holder's calendar, and one older than
+    `_CLOSE_DAY_REACH`. `today` is the date in the holding's workspace, for
+    the sweep, which runs outside any. `ledger` is the holding's trades.
     """
+    known_on = asset.last_price_on
+    last_price = asset.last_price
     asset.last_price = new_price
     asset.last_price_at = datetime.now(timezone.utc)
-    await upsert_today_value(session, asset, new_price, value_date=value_date)
+    # A price with no day keeps the last day known, so an older close is still
+    # told from a newer one.
+    asset.last_price_on = price_on or known_on
+    today = today or app_today()
+    if price_on is None or price_on >= today or today - price_on > _CLOSE_DAY_REACH:
+        await upsert_today_value(session, asset, new_price, value_date=today)
+    else:
+        await _store_earlier_close(session, asset, new_price, price_on, today, last_price, known_on, ledger)
+
+
+async def _store_earlier_close(
+    session: AsyncSession,
+    asset: Asset,
+    price: Decimal,
+    on: date,
+    today: date,
+    last_price: Optional[Decimal],
+    known_on: Optional[date],
+    ledger: Sequence[LedgerRecord],
+) -> None:
+    """Store a close from `on`, a day before today, at the units held on it.
+
+    A day after `on` stored at the last price known (a trade or a bank sync
+    did it) carries this close instead, at its own units. One at another price
+    has its own close, which the source no longer gives. So has every day when
+    `last_price` is not from `known_on`: that day unknown, or a price with no
+    day stored since under the day it was fetched. On days
+    before today, a value entered by hand or reported by a provider is never
+    touched.
+
+    Today is stored only when the latest value is not what the holding is
+    worth now: units traded since the close, or a day valued by hand.
+    """
+    since = asset.market_priced_since
+    # Units x price points only: a purchase-date placeholder has no price, and
+    # a provider's own balance comes without a price, with its gross, or from
+    # before the holding was linked to its ticker.
+    is_priced = and_(
+        AssetValue.source == "sync",
+        AssetValue.price.is_not(None),
+        AssetValue.gross_amount.is_(None),
+        *([AssetValue.date >= since] if since is not None else []),
+    )
+    # From the last market-priced point up to the close's day.
+    start = (
+        select(func.max(AssetValue.date))
+        .where(AssetValue.asset_id == asset.id, is_priced, AssetValue.date <= on)
+        .scalar_subquery()
+    )
+    points = list(
+        (
+            await session.execute(
+                select(AssetValue)
+                .where(
+                    AssetValue.asset_id == asset.id,
+                    reported_values(),
+                    AssetValue.date >= func.coalesce(start, on),
+                    AssetValue.date <= today,
+                )
+                .order_by(desc(AssetValue.date), desc(AssetValue.id))
+            )
+        ).scalars()
+    )
+    priced = [
+        p for p in points
+        if p.source == "sync" and p.price is not None and p.gross_amount is None
+        and (since is None or p.date >= since)
+    ]
+
+    carrying = [p for p in priced if on < p.date < today and p.price == last_price]
+    if carrying and (
+        known_on is None
+        or await session.scalar(
+            select(AssetValue.id)
+            .where(
+                AssetValue.asset_id == asset.id, is_priced, AssetValue.date == known_on,
+                AssetValue.price != last_price,
+            )
+            .limit(1)
+        )
+    ):
+        carrying = []
+    for point in priced:
+        if point.date == on or point in carrying:
+            units = _units_held_on(asset, point.date, priced, ledger, price)
+            amount = _bounded_units_value(asset, units, price)
+            if amount is not None:
+                point.amount = amount
+                point.price = price
+
+    latest = next((p for p in points if p.date >= on), None)
+    latest_amount = latest.amount if latest is not None else None
+    if not any(p.date == on for p in points):
+        units = _units_held_on(asset, on, priced, ledger, price)
+        amount = _bounded_units_value(asset, units, price) if units else None
+        if amount is not None:
+            session.add(
+                AssetValue(
+                    asset_id=asset.id, workspace_id=asset.workspace_id, amount=amount, price=price, date=on,
+                    source="sync",
+                )
+            )
+            if latest is None:
+                latest_amount = amount
+
+    worth_now = _bounded_units_value(asset, asset.units, price)
+    if worth_now is not None and (latest_amount is None or abs(latest_amount - worth_now) > _VALUE_STEP):
+        await upsert_today_value(session, asset, price, value_date=today)
+
+
+def _units_held_on(
+    asset: Asset, day: date, priced: Sequence[AssetValue], ledger: Sequence[LedgerRecord], price: Decimal
+) -> Optional[Decimal]:
+    """Units of a market-priced holding at the end of `day`, None when unknown.
+
+    From its trades when they explain what it holds. Otherwise from its stored
+    points (`priced`, newest first): the day's own, or the last one before it
+    when the units have not changed since. A bank can report a split's units a
+    day late: when the day's new `price` jumps from its stored one and today's
+    units take the jump back, they are the day's too.
+    """
+    before = next((point for point in priced if point.date <= day), None)
+    has_trades = any(kind != "split" for _, kind, *_ in ledger)
+    if asset.connection_id is None and has_trades:
+        return max(_ledger_units(ledger, day), Decimal("0"))
+    if before is None or before.price is None:
+        # Nothing before the first point of a synced holding: its connection
+        # had not reported it yet.
+        return None
+    if has_trades and _ledger_adds_up(asset, ledger):
+        return max(_ledger_units(ledger, day), Decimal("0"))
+    if any(kind == "split" and d >= before.date for d, kind, *_ in ledger):
+        return None
+    if asset.units is not None:
+        # The stored price is rounded, so units read back from it are not
+        # exact: today's count is, when the point agrees with it.
+        units = Decimal(str(asset.units))
+        rounding = Decimal(1).scaleb(-ASSET_PRICE_DECIMALS) * (units + 1) / 2
+
+        def held_then(point: AssetValue) -> bool:
+            return point.price is not None and abs(point.amount - point.price * units) <= rounding
+
+        # A day with no point also needs every later one to agree: units that
+        # changed and came back leave it unknown.
+        if held_then(before) and (
+            before.date == day or all(held_then(p) for p in priced if p.date > day)
+        ):
+            return units
+        if (
+            before.date == day
+            and asset_split_detection.is_jump(before.price, price)
+            # The units moved like a split's too, and the day keeps its worth
+            # within 10%: a small trade after a real move is not a split.
+            and asset_split_detection.is_jump(before.amount / before.price, units)
+            and abs(before.amount - price * units) <= before.amount / 10
+        ):
+            return units
+    return before.amount / before.price if before.date == day and before.price > 0 else None
+
+
+def _bounded_units_value(asset: Asset, units: Optional[Decimal], price: Decimal) -> Optional[Decimal]:
+    """units × price, None when the units are unknown or the column can't hold it (issue #642)."""
+    if units is None:
+        return None
+    try:
+        return bounded_asset_value(price * Decimal(str(units)))
+    except MoneyOutOfRange as exc:
+        logger.warning("Not storing a value for asset %s (units × price): %s", asset.id, exc)
+        return None
 
 
 async def upsert_today_value(
@@ -2334,12 +2896,8 @@ async def upsert_today_value(
         return
 
     today = value_date or app_today()
-    try:
-        new_amount = bounded_asset_value(price * Decimal(str(asset.units)))
-    except MoneyOutOfRange as exc:
-        logger.warning(
-            "Not storing today's value for asset %s (units × price): %s", asset.id, exc
-        )
+    new_amount = _bounded_units_value(asset, asset.units, price)
+    if new_amount is None:
         return
     query = select(AssetValue).where(AssetValue.asset_id == asset.id, AssetValue.date == today)
     if asset.connection_id is not None:
@@ -2440,7 +2998,17 @@ async def link_market_ticker(
     asset.valuation_method = "market_price"
     # A re-link to another symbol must not keep the previous company's logo.
     asset.logo_url = quote.logo_url
-    await _apply_price_to_asset(session, asset, Decimal(str(quote.price)))
+    # Its units may be gone, so the quote waits for the bank to report the
+    # holding again (ADR 0106). Read after the lock: a sync can mark it while
+    # the symbol is looked up.
+    held_back = withdrawal_unconfirmed(asset)
+    if not held_back:
+        await _apply_price_to_asset(session, asset, Decimal(str(quote.price)))
+    # Stored under today, the first day the market prices the holding: the
+    # days before it are the provider's (ADR 0104). With the quote held back,
+    # the day of another symbol's price must not keep this one's closes out.
+    asset.last_price_on = None if held_back else quote.units_on
+    asset.market_priced_since = app_today()
     await session.flush()
 
 
@@ -2495,6 +3063,8 @@ async def unlink_market_ticker(session: AsyncSession, asset: Asset) -> None:
     asset.valuation_method = "manual"
     asset.last_price = None
     asset.last_price_at = None
+    asset.last_price_on = None
+    asset.market_priced_since = None
 
     raw = (asset.external_metadata or {}).get(PROVIDER_VALUE_METADATA_KEY)
     try:
@@ -2525,6 +3095,53 @@ async def unlink_market_ticker(session: AsyncSession, asset: Asset) -> None:
     await session.flush()
 
 
+async def _traded_assets(session: AsyncSession, asset_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    """The holdings among ``asset_ids`` with at least one trade, in one query."""
+    if not asset_ids:
+        return set()
+    rows = await session.execute(
+        select(AssetTransaction.asset_id).where(AssetTransaction.asset_id.in_(asset_ids)).distinct()
+    )
+    return set(rows.scalars().all())
+
+
+async def _split_histories(
+    session: AsyncSession,
+    provider: MarketPriceProvider,
+    assets: Sequence[Asset],
+    prices: dict[uuid.UUID, Decimal],
+) -> dict[str, DailyCloses]:
+    """Daily closes and splits, by upper-case ticker, for the holdings whose
+    new price is a jump from the stored one (ADR 0103).
+
+    Asked once per ticker, from the earliest stored price among its holdings,
+    and only for a holding with trades: with none, nothing was held for a
+    split to apply to. Nothing is locked yet; a failed or rate-limited
+    answer leaves the ticker out and the refresh goes on.
+    """
+    flagged = [
+        asset
+        for asset in assets
+        if asset.id in prices
+        and asset_split_detection.eligible(asset, provider)
+        and asset_split_detection.is_jump(Decimal(str(asset.last_price)), prices[asset.id])
+    ]
+    traded = await _traded_assets(session, [asset.id for asset in flagged])
+    earliest: dict[str, date] = {}
+    for asset in flagged:
+        before_on = asset_split_detection.quoted_on(asset)
+        if asset.id in traded and asset.ticker and before_on is not None:
+            key = asset.ticker.upper()
+            earliest[key] = min(before_on, earliest.get(key, before_on))
+    histories: dict[str, DailyCloses] = {}
+    today = app_today()
+    for ticker, before_on in earliest.items():
+        history = await asset_split_detection.fetch_history(provider, ticker, before_on, today)
+        if history is not None:
+            histories[ticker] = history
+    return histories
+
+
 async def refresh_market_price_asset(
     session: AsyncSession,
     asset: Asset,
@@ -2533,11 +3150,14 @@ async def refresh_market_price_asset(
 ) -> bool:
     """Re-quote a single market-priced asset and update its cached price.
 
-    Returns True when a new quote was persisted, False otherwise (no quote
-    available, stale price unchanged, missing fields, or a holding linked to
-    another ticker or unlinked during the lookup).
+    Returns True when the holding has the latest price, False otherwise (no quote
+    available, stale price unchanged, missing fields, a holding linked to
+    another ticker or unlinked during the lookup, or one whose withdrawal is
+    unconfirmed: that one keeps its last value, ADR 0106).
     """
     if asset.valuation_method != "market_price" or not asset.ticker:
+        return False
+    if withdrawal_unconfirmed(asset):
         return False
     ticker = asset.ticker
 
@@ -2554,14 +3174,17 @@ async def refresh_market_price_asset(
     if quote is None or quote.price is None:
         return False
 
-    # The quote carries no trading day. On a split day, before the market
-    # opens, it is the previous session's close per pre-split unit, and stored
-    # under today it would be multiplied by the units after the split (issue
-    # #1357). Ask for the latest close's day and wait for one from the split
-    # day on, as the batch refresh does.
-    split_on = (await _last_split_dates(session, [asset.id])).get(asset.id)
-    price = Decimal(str(quote.price))
-    if split_on is not None and quote_may_predate_split(asset.last_price_at, split_on):
+    # On a split day, before the market opens, the quote is the previous
+    # session's close per pre-split unit, and it would be multiplied by the
+    # units after the split (issue #1357). One that doesn't say its trading
+    # day asks for the latest close's, and waits for one from the split day
+    # on, as the batch refresh does.
+    split_on = (await _last_split_dates(session, {asset.id: app_today()})).get(asset.id)
+    close = LatestClose(Decimal(str(quote.price)), quote.price_on, quote.split_on)
+    if split_on is not None and close.on is not None:
+        if close.on < split_on:
+            return await _has_price_since(session, asset, ticker, split_on)
+    elif split_on is not None and quote_may_predate_split(asset.last_price_at, split_on):
         try:
             closes = await provider.get_latest_closes([asset.ticker])
         except MarketPriceRateLimitedError:
@@ -2569,18 +3192,37 @@ async def refresh_market_price_asset(
         except Exception as e:
             logger.warning("Latest close lookup failed for %s: %s", asset.ticker, e)
             return False
-        close = closes.get(asset.ticker.upper())
-        if close is None or close.on is None or close.on < split_on:
+        dated = closes.get(asset.ticker.upper())
+        if dated is None or dated.on is None:
             return False
+        if dated.on < split_on:
+            return await _has_price_since(session, asset, ticker, split_on)
         # The validated close carries both the trading day and the price that
         # belongs to it. Keeping the live quote's price here would pair an
         # undated, possibly pre-split quote with a post-split close date.
-        price = close.price
+        close = dated
+    price = close.price
+
+    # Before the lock: a split suggestion needs the symbol's history, and the
+    # market source is never asked while the holding is held. A quote in
+    # another currency than the holding's says nothing about its units.
+    history: Optional[DailyCloses] = None
+    if quote.currency == asset.currency and not _is_older_close(asset, close):
+        history = (await _split_histories(session, provider, [asset], {asset.id: price})).get(
+            ticker.upper()
+        )
 
     await _reload_locked(session, asset)
     if asset.valuation_method != "market_price" or asset.ticker != ticker:
         return False
-    await _apply_price_to_asset(session, asset, price)
+    if withdrawal_unconfirmed(asset):
+        return False
+    # One that already has a newer price has nothing to update, and nothing failed.
+    if not _is_older_close(asset, close):
+        if quote.currency == asset.currency:
+            await asset_split_detection.record_jump(session, asset, price, close.units_on, history)
+        ledger = (await _load_ledgers(session, [asset.id])).get(asset.id, [])
+        await _apply_price_to_asset(session, asset, price, price_on=close.units_on, ledger=ledger)
     # Opportunistic logo backfill: assets created before Brandfetch was
     # configured have no logo_url. On the next single-asset refresh (which
     # goes through the full get_quote → website lookup), stamp it in.
@@ -2590,6 +3232,20 @@ async def refresh_market_price_asset(
         asset.logo_url = quote.logo_url
     await session.flush()
     return True
+
+
+async def _has_price_since(session: AsyncSession, asset: Asset, ticker: str, split_on: date) -> bool:
+    """Whether the holding already has a price from its split's day on.
+
+    An older quote then has nothing to update, and nothing failed. The row is
+    read again: it can have changed during the lookup.
+    """
+    await _reload_locked(session, asset)
+    if asset.valuation_method != "market_price" or asset.ticker != ticker:
+        return False
+    if withdrawal_unconfirmed(asset):
+        return False
+    return asset.last_price_on is not None and asset.last_price_on >= split_on
 
 
 def quote_may_predate_split(last_price_at: Optional[datetime], split_on: Optional[date]) -> bool:
@@ -2610,22 +3266,41 @@ def quote_may_predate_split(last_price_at: Optional[datetime], split_on: Optiona
     return split_on >= last_price_at.astimezone(app_timezone()).date()
 
 
-async def _last_split_dates(
+async def _load_ledgers(
     session: AsyncSession, asset_ids: list[uuid.UUID]
-) -> dict[uuid.UUID, date]:
-    """Date of each holding's latest split up to today, in one query."""
+) -> dict[uuid.UUID, list[LedgerRecord]]:
+    """Every trade and split of each holding, in the order recorded, in one query."""
+    ledgers: dict[uuid.UUID, list[LedgerRecord]] = {}
     if not asset_ids:
+        return ledgers
+    rows = await session.execute(
+        select(
+            AssetTransaction.asset_id, AssetTransaction.date, AssetTransaction.kind, AssetTransaction.quantity,
+            AssetTransaction.old_units, AssetTransaction.new_units, AssetTransaction.legacy_quantity_precision,
+        )
+        .where(AssetTransaction.asset_id.in_(asset_ids))
+        .order_by(AssetTransaction.date, AssetTransaction.created_at, AssetTransaction.id)
+    )
+    for aid, d, kind, quantity, old_units, new_units, legacy in rows.all():
+        ledgers.setdefault(aid, []).append((d, kind, quantity, old_units, new_units, bool(legacy)))
+    return ledgers
+
+
+async def _last_split_dates(
+    session: AsyncSession, todays: dict[uuid.UUID, date]
+) -> dict[uuid.UUID, date]:
+    """Date of each holding's latest split up to its own today (`todays`), in one query."""
+    if not todays:
         return {}
     rows = await session.execute(
-        select(AssetTransaction.asset_id, func.max(AssetTransaction.date))
+        select(AssetTransaction.asset_id, AssetTransaction.date)
         .where(
-            AssetTransaction.asset_id.in_(asset_ids),
+            AssetTransaction.asset_id.in_(list(todays)),
             AssetTransaction.kind == "split",
-            AssetTransaction.date <= app_today(),
         )
-        .group_by(AssetTransaction.asset_id)
+        .order_by(AssetTransaction.date)
     )
-    return {aid: d for aid, d in rows.all()}
+    return {aid: d for aid, d in rows.all() if d <= todays[aid]}
 
 
 async def _workspace_todays(
@@ -2652,8 +3327,10 @@ async def refresh_all_market_prices(
     reads closes other workspaces already fetched from the shared cache and
     downloads only the rest. Falls back silently to per-asset refresh
     if the batch returns nothing (provider without bulk support, or a hard
-    failure on Yahoo's end). A close from before the holding's latest
-    recorded split is skipped, not stored.
+    failure on Yahoo's end). Each price is stored on the trading day it is
+    from, not on the day the refresh runs (ADR 0104). A close from before the
+    holding's latest recorded split is skipped, not stored. A holding whose
+    withdrawal is unconfirmed keeps its last value (ADR 0106).
 
     ``workspace_id`` narrows the sweep to one workspace. The scheduled task
     leaves it out (it really does mean every user); the manual refresh
@@ -2681,7 +3358,11 @@ async def refresh_all_market_prices(
     result = await session.execute(select(Asset).where(*conditions))
     assets = list(result.scalars().all())
     todays = await _workspace_todays(session, {asset.workspace_id for asset in assets})
-    assets = [a for a in assets if not is_sold(a, todays.get(a.workspace_id))]
+    assets = [
+        a
+        for a in assets
+        if not is_sold(a, todays.get(a.workspace_id)) and not withdrawal_unconfirmed(a)
+    ]
 
     if not assets:
         return {"refreshed": 0, "skipped": 0, "rate_limited": 0}
@@ -2713,7 +3394,8 @@ async def refresh_all_market_prices(
     # provider error, etc.). These quote calls happen before anything is
     # locked: a slow fallback would otherwise keep FOR UPDATE on every
     # selected holding, other workspaces included during the scheduled sweep.
-    fallback_quotes: dict[str, Decimal] = {}
+    fallback_quotes: dict[str, LatestClose] = {}
+    fallback_currencies: dict[str, str] = {}
     fallback_logos: dict[str, Optional[str]] = {}
     attempted: set[str] = set()
     rate_limited = False
@@ -2738,8 +3420,24 @@ async def refresh_all_market_prices(
             continue
         if quote is None or quote.price is None:
             continue
-        fallback_quotes[ticker] = Decimal(str(quote.price))
+        fallback_quotes[ticker] = LatestClose(Decimal(str(quote.price)), quote.price_on, quote.split_on)
+        fallback_currencies[ticker] = quote.currency
         fallback_logos[ticker] = quote.logo_url
+
+    # A price that jumps may be a split (ADR 0103): the symbol's history is
+    # asked for now, before anything is locked. A quote in another currency
+    # than the holding's says nothing about its units.
+    new_prices: dict[uuid.UUID, Decimal] = {}
+    for asset in assets:
+        close = closes.get(asset.ticker.upper()) if closes and asset.ticker else None
+        if close is None and fallback_currencies.get(asset.ticker or "") != asset.currency:
+            continue
+        quoted = close or fallback_quotes.get(asset.ticker or "")
+        if quoted is not None and not _is_older_close(asset, quoted):
+            new_prices[asset.id] = quoted.price
+    histories: dict[str, DailyCloses] = (
+        {} if rate_limited else await _split_histories(session, provider, assets, new_prices)
+    )
 
     # An editor can delete a holding or change its ticker while the provider
     # is answering. Re-read the rows that still match under the same
@@ -2768,6 +3466,7 @@ async def refresh_all_market_prices(
         asset.id: asset
         for asset in locked_rows
         if not is_sold(asset, todays.get(asset.workspace_id))
+        and not withdrawal_unconfirmed(asset)
     }
 
     # Split dates are read only now, after the holdings are locked: a split
@@ -2775,7 +3474,10 @@ async def refresh_all_market_prices(
     # or a 2-for-1 would store the pre-split close under today and multiply
     # it by the units after the split (issue #1357). Reading them before the
     # lock kept the pre-split view and valued the holding ten times over.
-    last_split = await _last_split_dates(session, list(current_by_id))
+    last_split = await _last_split_dates(
+        session, {aid: todays.get(asset.workspace_id, app_today()) for aid, asset in current_by_id.items()}
+    )
+    ledgers = await _load_ledgers(session, list(current_by_id))
 
     refreshed = 0
     skipped = 0
@@ -2791,27 +3493,27 @@ async def refresh_all_market_prices(
             continue
 
         close = closes.get(current.ticker.upper()) if closes and current.ticker else None
+        from_batch = close is not None
         split_on = last_split.get(current.id)
-        if close is not None and close.on is not None and split_on is not None and close.on < split_on:
-            # Before the market opens on a split day, the latest close is the
-            # previous session's, per pre-split unit. Stored under today it
-            # would be multiplied by the units after the split (issue #1357),
-            # so wait for a close from the split day on.
-            skipped += 1
-            continue
-        price: Optional[Decimal] = close.price if close is not None else None
         logo_url: Optional[str] = None
-        if price is None and current.ticker:
-            if quote_may_predate_split(current.last_price_at, split_on):
-                # A single quote has no trading day, so on a split day it
-                # can't be told from the previous session's pre-split close.
-                skipped += 1
-                continue
+        if close is None and current.ticker:
             # Only a quote for the ticker the holding has now: one fetched
             # for the ticker it used to have belongs to another holding.
-            price = fallback_quotes.get(current.ticker)
+            close = fallback_quotes.get(current.ticker)
             logo_url = fallback_logos.get(current.ticker)
-        if price is None:
+            if close is not None and close.on is None and quote_may_predate_split(current.last_price_at, split_on):
+                # A quote with no trading day can't be told, on a split day,
+                # from the previous session's pre-split close.
+                skipped += 1
+                continue
+        if close is None:
+            skipped += 1
+            continue
+        if close.on is not None and split_on is not None and close.on < split_on:
+            # Before the market opens on a split day, the latest close is the
+            # previous session's, per pre-split unit. As the latest price it
+            # would be multiplied by the units after the split (issue #1357),
+            # so wait for a close from the split day on.
             skipped += 1
             continue
 
@@ -2826,7 +3528,21 @@ async def refresh_all_market_prices(
                 skipped += 1
                 continue
 
-        await _apply_price_to_asset(session, current, price)
+        if _is_older_close(current, close):
+            skipped += 1
+            continue
+        if from_batch or fallback_currencies.get(current.ticker or "") == current.currency:
+            await asset_split_detection.record_jump(
+                session,
+                current,
+                close.price,
+                close.units_on,
+                histories.get(current.ticker.upper()) if current.ticker else None,
+            )
+        await _apply_price_to_asset(
+            session, current, close.price, price_on=close.units_on, today=todays.get(current.workspace_id),
+            ledger=ledgers.get(current.id, ()),
+        )
         if logo_url and not current.logo_url:
             current.logo_url = logo_url
         refreshed += 1

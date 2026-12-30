@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-from jose import jwt
+import jwt
 
 from app.agents.services.crypto import decrypt, encrypt
 from app.core.config import Settings, get_settings
@@ -292,6 +292,11 @@ def booking_date(raw: dict) -> Optional[date]:
     return _plausible_date(raw.get("booking_date"))
 
 
+def transaction_date(raw: dict) -> Optional[date]:
+    """The transaction date a payload carries, unless missing or a placeholder."""
+    return _plausible_date(raw.get("transaction_date"))
+
+
 def dated_by_booking_only(raw: dict) -> bool:
     """Whether a payload carries neither a transaction nor a value date, so
     nothing tells its entry's day apart from the day it booked."""
@@ -343,6 +348,19 @@ _ING_SEPA_PREFIX = re.compile(
 def strip_sepa_prefix(text: str) -> str:
     """`text` without ING's SEPA key prefix, for rows stored before it was dropped."""
     return _ING_SEPA_PREFIX.sub("", text, count=1).strip()
+
+
+# Some banks open the remittance text of a pending card purchase with the
+# moment it was authorised, month-day and time: Bank Norwegian (NO) holds
+# "11-27 12:30:34 SHOP OSLO NO" and books it as "SHOP OSLO NO". The stamp
+# is the hold's own; the booked entry never carries it.
+_CARD_HOLD_STAMP = re.compile(r"^\s*\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+")
+
+
+def strip_card_hold_stamp(text: str) -> str:
+    """`text` without a card hold's authorisation stamp, for comparing a hold
+    with the booked entry that settles it."""
+    return _CARD_HOLD_STAMP.sub("", text, count=1).strip()
 
 
 def _description_remittance(value: Any) -> str:
@@ -414,6 +432,14 @@ def is_account_txn_id(account_uid: str, external_id: Optional[str], raw: Any) ->
 
 
 
+def _has_entry_reference(raw: dict) -> bool:
+    """Whether the entry in `raw` has a reference; "0" is one a bank left out.
+
+    `raw` can be any provider's payload, a plugin's included, so the value
+    may not be a string: a number counts as a reference too."""
+    return str(raw.get("entry_reference") or "").strip() not in ("", "0")
+
+
 def rekeyed_txn_id(
     old_uid: str, new_uid: str, external_id: Optional[str], raw: Any
 ) -> Optional[str]:
@@ -427,8 +453,7 @@ def rekeyed_txn_id(
     """
     if not isinstance(raw, dict) or not external_id:
         return None
-    entry_ref = (raw.get("entry_reference") or "").strip()
-    if entry_ref and entry_ref != "0":
+    if _has_entry_reference(raw):
         return None
     old_id = _txn_fingerprint(old_uid, raw)
     new_id = _txn_fingerprint(new_uid, raw)
@@ -438,6 +463,26 @@ def rekeyed_txn_id(
         if external_id == _repeat_external_id(old_id, occurrence):
             return _repeat_external_id(new_id, occurrence)
     return None
+
+
+#: What `_txn_fingerprint` reads of an entry, besides the account uid.
+_FINGERPRINT_KEYS = (
+    "booking_date", "value_date", "transaction_date", "transaction_amount",
+    "credit_debit_indicator", "remittance_information",
+    "creditor", "creditor_account", "creditor_name",
+    "debtor", "debtor_account", "debtor_name",
+)
+
+
+def fingerprint_fields(raw: Any) -> dict:
+    """The part of an entry without a reference its uid-scoped id is made of,
+    empty for an entry with one. Enough for `rekeyed_txn_id` to give the id
+    again under another account uid once the rest of the payload is gone."""
+    if not isinstance(raw, dict):
+        return {}
+    if _has_entry_reference(raw):
+        return {}
+    return {key: raw[key] for key in _FINGERPRINT_KEYS if raw.get(key) is not None}
 
 
 # Identical entries on one day past this many are not re-keyed.

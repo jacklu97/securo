@@ -9,6 +9,7 @@ import type {
   CardRecurringResponse,
   AppNotificationList,
   NotificationPreference,
+  PluginNotificationKind,
   User,
   AdminUser,
   AdminAccessLogList,
@@ -34,6 +35,8 @@ import type {
   Account,
   AccountCard,
   AccountSummary,
+  AccountBalanceAdjustment,
+  AccountBalanceUpdate,
   AccountRunningBalancePoint,
   Collection,
   CreditCardBill,
@@ -66,6 +69,20 @@ import type {
   PriceBilling,
   InvoiceLineInput,
   InvoiceShareLink,
+  FiscalCheck,
+  FiscalChoices,
+  FiscalClientCheck,
+  FiscalConfig,
+  FiscalDocument,
+  FiscalDocumentFacets,
+  FiscalDocumentGroup,
+  FiscalEnvironment,
+  FiscalIssuePayload,
+  FiscalIssuer,
+  FiscalIssuerSetup,
+  FiscalNeed,
+  FiscalOption,
+  FiscalPreview,
   IssuerProfile,
   IssuerTaxId,
   InvoiceSettings,
@@ -114,6 +131,14 @@ import type {
   AssetOrderImport,
   AssetPriceRefreshResult,
   AssetTransaction,
+  AssetIncome,
+  AssetIncomeInput,
+  AssetIncomeList,
+  AssetIncomeSummary,
+  AssetIncomeLinkInput,
+  AssetLinkAction,
+  AssetSplitSuggestion,
+  TransactionAssetLinks,
   AssetValue,
   MarketSymbolMatch,
   MarketSymbolQuote,
@@ -134,9 +159,11 @@ import type {
   OnboardingState,
   SpendingByCategory,
   MonthlyTrend,
+  MonthSheet,
   BalanceHistory,
   PaginatedTransactions,
   ReportResponse,
+  CashFlowTimingChange,
   PluginReportResponse,
   CategoryStatementResponse,
   Group,
@@ -166,6 +193,8 @@ import type {
   DocumentKind,
   DocumentReceiptTransaction,
   PortfolioInvestedPoint,
+  PriceHistoryFillResult,
+  PriceHistoryGaps,
 } from '@/types'
 
 const api = axios.create({
@@ -748,6 +777,10 @@ export const accounts = {
     const { data } = await api.post(`/accounts/${id}/loan-balance`, body)
     return data
   },
+  adjustBalance: async (id: string, body: AccountBalanceUpdate): Promise<AccountBalanceAdjustment> => {
+    const { data } = await api.post(`/accounts/${id}/balance-adjustment`, body)
+    return data
+  },
   bills: async (id: string, limit = 24): Promise<CreditCardBill[]> => {
     const { data } = await api.get(`/accounts/${id}/bills`, { params: { limit } })
     return data
@@ -845,6 +878,7 @@ export const transactions = {
     exclude_transfers?: boolean
     user_pnl_only?: boolean
     exclude_ignored?: boolean
+    exclude_hidden_from_dashboard?: boolean
     flagged?: boolean
     flag_due?: FlagDue
     unpaid_only?: boolean
@@ -855,6 +889,7 @@ export const transactions = {
     max_amount?: number
     sort_by?: string
     sort_dir?: 'asc' | 'desc'
+    accounting_mode?: 'cash' | 'accrual'
   }): Promise<PaginatedTransactions> => {
     const { data } = await api.get('/transactions', {
       params,
@@ -913,6 +948,11 @@ export const transactions = {
   // in the meantime.
   markRead: async (id: string, workspaceId?: string | null): Promise<Transaction> => {
     const { data } = await api.patch(`/transactions/${id}/read`, undefined, workspaceHeader(workspaceId))
+    return data
+  },
+  // Issue #2039: the way back, put the marker on one row again.
+  markUnread: async (id: string, workspaceId?: string | null): Promise<Transaction> => {
+    const { data } = await api.patch(`/transactions/${id}/unread`, undefined, workspaceHeader(workspaceId))
     return data
   },
   markAllRead: async (workspaceId?: string | null): Promise<{ updated: number }> => {
@@ -1188,6 +1228,8 @@ export interface PayeeWritePayload {
   is_favorite?: boolean
   /** Replaces the whole set. Omit to leave documents untouched. */
   tax_ids?: PayeeTaxId[]
+  /** Replaces all of it. Omit to leave it untouched. */
+  fiscal_details?: FiscalConfig
 }
 
 export interface PricePayload {
@@ -1207,6 +1249,7 @@ export interface ProductPayload {
   unit?: string | null
   active?: boolean
   fiscal_refs?: Record<string, string> | null
+  fiscal_document_type?: string | null
   prices?: PricePayload[]
 }
 
@@ -1317,6 +1360,9 @@ export interface GroupSettlementPayload {
   // account and links it via transaction_id. Mutually exclusive with
   // passing transaction_id directly.
   account_id?: string | null
+  // The receiver's side: the credit lands on this account of theirs.
+  // Mutually exclusive with receiver_transaction_id.
+  receiver_account_id?: string | null
   description?: string | null
 }
 
@@ -1372,6 +1418,15 @@ export const groups = {
     },
     delete: async (groupId: string, settlementId: string): Promise<void> => {
       await api.delete(`/groups/${groupId}/settlements/${settlementId}`)
+    },
+    // The member being paid links the credit that really arrived, in place
+    // of the one the settlement wrote for them.
+    linkReceiverTransaction: async (groupId: string, settlementId: string, transactionId: string): Promise<GroupSettlement> => {
+      const { data } = await api.put(
+        `/groups/${groupId}/settlements/${settlementId}/receiver-transaction`,
+        { transaction_id: transactionId },
+      )
+      return data
     },
   },
   balances: async (groupId: string): Promise<GroupBalances> => {
@@ -1644,6 +1699,26 @@ export const recurring = {
     const { data } = await api.post('/recurring-transactions/generate')
     return data
   },
+  /**
+   * Generate one bill's next occurrence now, whether or not its date has come.
+   * `nextOccurrence` is the one the row showed: the API refuses (409) when the
+   * bill has moved on since, instead of generating the one after it.
+   */
+  generateNow: async (
+    id: string,
+    nextOccurrence: string,
+  ): Promise<{
+    generated: number
+    linked: number
+    /** The day the settled occurrence was due, by the bill's rules as the API read them. */
+    due_date: string
+    recurring: RecurringTransaction
+  }> => {
+    const { data } = await api.post(`/recurring-transactions/${id}/generate`, {
+      next_occurrence: nextOccurrence,
+    })
+    return data
+  },
   holidayCalendars: async (): Promise<HolidayCalendarCountry[]> => {
     const { data } = await api.get('/recurring-transactions/holiday-calendars')
     return data
@@ -1799,15 +1874,19 @@ export const onboarding = {
 }
 
 export const dashboard = {
+  monthSheet: async (month: string, accountIds?: string[]): Promise<MonthSheet> => {
+    const { data } = await api.get('/dashboard/month-sheet', { params: { month, account_ids: accountIds }, paramsSerializer: { indexes: null } })
+    return data
+  },
   gettingStarted: async (): Promise<GettingStartedProgress> => {
     const { data } = await api.get('/dashboard/getting-started')
     return data
   },
-  summary: async (month?: string, balanceDate?: string, accountIds?: string[], assetGroupIds?: string[]): Promise<DashboardSummary> => {
+  summary: async (month?: string, balanceDate?: string, accountIds?: string[], assetGroupIds?: string[], accountingMode?: 'cash' | 'accrual'): Promise<DashboardSummary> => {
     const hasFilter = (accountIds && accountIds.length > 0) || (assetGroupIds && assetGroupIds.length > 0)
     const { data } = await api.get('/dashboard/summary', {
       params: {
-        month, balance_date: balanceDate,
+        month, balance_date: balanceDate, accounting_mode: accountingMode,
         ...(accountIds && accountIds.length > 0 ? { account_ids: accountIds } : {}),
         ...(assetGroupIds && assetGroupIds.length > 0 ? { asset_group_ids: assetGroupIds } : {}),
       },
@@ -1825,7 +1904,7 @@ export const dashboard = {
     const { data } = await api.get('/dashboard/monthly-trend', { params: { months, ...(extra.params ?? {}) }, ...(extra.paramsSerializer ? { paramsSerializer: extra.paramsSerializer } : {}) })
     return data
   },
-  projectedTransactions: async (params?: { month?: string; account_id?: string; from?: string; to?: string }): Promise<ProjectedTransaction[]> => {
+  projectedTransactions: async (params?: { month?: string; account_id?: string; from?: string; to?: string; accounting_mode?: 'cash' | 'accrual' }): Promise<ProjectedTransaction[]> => {
     const { data } = await api.get('/dashboard/projected-transactions', { params })
     return data
   },
@@ -1939,7 +2018,7 @@ export const assets = {
   deleteValue: async (valueId: string): Promise<void> => {
     await api.delete(`/assets/values/${valueId}`)
   },
-  portfolioTrend: async (): Promise<{ assets: { id: string; name: string; type: string; group_id: string | null }[]; trend: Record<string, unknown>[]; total: number }> => {
+  portfolioTrend: async (): Promise<{ assets: { id: string; name: string; display_name: string | null; type: string; group_id: string | null }[]; trend: Record<string, unknown>[]; total: number }> => {
     const { data } = await api.get('/assets/portfolio-trend')
     return data
   },
@@ -1996,6 +2075,9 @@ export const assets = {
     assetIds?: string[],
     workspaceId?: string | null,
     method: PerformanceMethod = 'twr',
+    includeHoldings = false,
+    startDate?: string,
+    endDate?: string,
   ): Promise<PortfolioPerformance> => {
     const hasGroups = assetGroupIds != null && assetGroupIds.length > 0
     const { data } = await api.get('/assets/performance', {
@@ -2009,11 +2091,14 @@ export const assets = {
           : {}),
         period,
         method,
+        ...(includeHoldings ? { include_holdings: true } : {}),
         ...(hasGroups ? { asset_group_ids: assetGroupIds } : {}),
         ...(selectedAssetGroupIds?.length
           ? { selected_asset_group_ids: selectedAssetGroupIds }
           : {}),
         ...(assetIds?.length ? { asset_ids: assetIds } : {}),
+        ...(startDate ? { start_date: startDate } : {}),
+        ...(endDate ? { end_date: endDate } : {}),
       },
       paramsSerializer: { indexes: null as null },
     })
@@ -2098,6 +2183,73 @@ export const assets = {
   },
   deleteTransaction: async (txId: string): Promise<Asset> => {
     const { data } = await api.delete(`/assets/transactions/${txId}`)
+    return data
+  },
+  splitSuggestions: async (): Promise<AssetSplitSuggestion[]> => {
+    const { data } = await api.get('/assets/split-suggestions')
+    return data
+  },
+  /** Records the suggested split, or the ratio and date the user edited it to. */
+  acceptSplitSuggestion: async (
+    id: string,
+    edit?: { old_units: number; new_units: number; date: string },
+  ): Promise<Asset> => {
+    const { data } = await api.post(`/assets/split-suggestions/${id}/accept`, edit ?? {})
+    return data
+  },
+  dismissSplitSuggestion: async (id: string): Promise<void> => {
+    await api.post(`/assets/split-suggestions/${id}/dismiss`)
+  },
+  incomes: async (assetId: string): Promise<AssetIncomeList> => {
+    const { data } = await api.get(`/assets/${assetId}/incomes`)
+    return data
+  },
+  /** Income received by month, type and holding, since `startDate` (all of it when left out). */
+  incomeSummary: async ({ startDate, assetGroupIds, workspaceId }: {
+    startDate?: string
+    assetGroupIds?: string[] | null
+    /** The workspace the answer is cached under, which another browser tab can switch away from. */
+    workspaceId: string
+  }): Promise<AssetIncomeSummary> => {
+    const { data } = await api.get('/assets/incomes/summary', {
+      ...workspaceHeader(workspaceId),
+      params: {
+        start_date: startDate,
+        asset_group_ids: assetGroupIds?.length ? assetGroupIds : undefined,
+      },
+      paramsSerializer: { indexes: null as null },
+    })
+    return data
+  },
+  createIncome: async (assetId: string, income: AssetIncomeInput): Promise<AssetIncome> => {
+    const { data } = await api.post(`/assets/${assetId}/incomes`, income)
+    return data
+  },
+  updateIncome: async (incomeId: string, income: Partial<AssetIncomeInput>): Promise<AssetIncome> => {
+    const { data } = await api.patch(`/assets/incomes/${incomeId}`, income)
+    return data
+  },
+  deleteIncome: async (incomeId: string): Promise<void> => {
+    await api.delete(`/assets/incomes/${incomeId}`)
+  },
+  incomeLinks: async (transactionId: string): Promise<TransactionAssetLinks> => {
+    const { data } = await api.get(`/assets/income-links/${transactionId}`)
+    return data
+  },
+  /** Link several credits, each whole, to one holding. */
+  linkCredits: async (
+    transactionIds: string[],
+    { asset_id, ...link }: AssetLinkAction,
+  ): Promise<{ updated: number; skipped: number; no_rate: string[] }> => {
+    const { data } = await api.post(`/assets/${asset_id}/income-links`, { transaction_ids: transactionIds, ...link })
+    return data
+  },
+  replaceIncomeLinks: async (
+    transactionId: string,
+    links: AssetIncomeLinkInput[],
+    version?: string,
+  ): Promise<TransactionAssetLinks> => {
+    const { data } = await api.put(`/assets/income-links/${transactionId}`, { links, version })
     return data
   },
   buy: async (
@@ -2237,6 +2389,19 @@ export const reports = {
   cashFlow: async (months = 6, interval = 'daily', baseline = false, accountIds?: string[]): Promise<ReportResponse> => {
     const extra = acctIdsParam(accountIds)
     const { data } = await api.get('/reports/cash-flow', { params: { months, interval, baseline, ...(extra.params ?? {}) }, ...(extra.paramsSerializer ? { paramsSerializer: extra.paramsSerializer } : {}) })
+    return data
+  },
+  // The cash flow report with one projected payment moved. A POST so the
+  // amount and dates travel in the body, not in a logged query string.
+  // workspaceId pins the request to the workspace the form was filled in.
+  cashFlowScenario: async (
+    body: { months: number; interval: string; baseline: boolean; account_ids?: string[] } & CashFlowTimingChange,
+    workspaceId?: string | null,
+  ): Promise<ReportResponse> => {
+    const { data } = await api.post('/reports/cash-flow/scenario', body, {
+      ...readOnly,
+      ...workspaceHeader(workspaceId),
+    })
     return data
   },
   // `month` is "YYYY-MM"; the response covers it and the `months - 1` before it.
@@ -2700,7 +2865,7 @@ export const notifications = {
   },
   // `workspaceId` pins the write: it may wait in line while another tab switches workspace.
   setPreference: async (change: {
-    kind: AppNotificationKind
+    kind: AppNotificationKind | PluginNotificationKind
     channel: string
     enabled: boolean
     workspaceId?: string
@@ -2727,6 +2892,7 @@ export type SearchHitType =
   | 'category'
   | 'goal'
   | 'asset'
+  | 'fiscal_document'
 
 export interface SearchHit {
   type: SearchHitType
@@ -2751,9 +2917,25 @@ export const search = {
 
 // App-level feature flags (whether optional modules like agents are mounted)
 export interface AppInfo {
-  features: { agents: boolean; tesouro_direto?: boolean; performance_benchmarks?: boolean; plugins?: boolean; document_ai?: boolean; voice_input?: boolean; category_fallback?: boolean; category_fallback_settings?: boolean; managed?: boolean }
+  features: { agents: boolean; tesouro_direto?: boolean; performance_benchmarks?: boolean; plugins?: boolean; document_ai?: boolean; voice_input?: boolean; category_fallback?: boolean; category_fallback_settings?: boolean; fiscal_documents?: boolean; managed?: boolean }
   /** The operator's page for the account holder's subscription; only a hosted instance sends one. */
   account_management_url?: string | null
+}
+
+// Filling in a holding's values before it was added (ADR 0080).
+export const priceHistory = {
+  gaps: async (): Promise<PriceHistoryGaps> => {
+    const { data } = await api.get('/price-history/gaps')
+    return data
+  },
+  fill: async (assetId: string, symbol: string): Promise<PriceHistoryFillResult> => {
+    const { data } = await api.post(`/price-history/assets/${assetId}/fill`, { symbol })
+    return data
+  },
+  remove: async (assetId: string): Promise<{ removed: number }> => {
+    const { data } = await api.delete(`/price-history/assets/${assetId}`)
+    return data
+  },
 }
 
 export const info = {
@@ -3595,6 +3777,180 @@ export const invoiceSchedules = {
   },
 }
 
+export interface FiscalDocumentFilters {
+  environment?: FiscalEnvironment
+  /** By competence, both days in. */
+  start?: string
+  end?: string
+  /** Client, number or key. */
+  q?: string
+}
+
+export const fiscalDocuments = {
+  issuers: async (): Promise<FiscalIssuer[]> => {
+    const { data } = await api.get('/fiscal-documents/issuers')
+    return data
+  },
+  choices: async (workspaceId?: string): Promise<FiscalChoices> => {
+    const { data } = await api.get('/fiscal-documents/settings', workspaceHeader(workspaceId))
+    return data
+  },
+  /** What is left out stays as it is. `workspaceId` pins the write: it may
+   *  wait in line while the person switches workspace. */
+  saveChoices: async (
+    payload: Partial<FiscalChoices>,
+    workspaceId?: string,
+  ): Promise<FiscalChoices> => {
+    const { data } = await api.put(
+      '/fiscal-documents/settings',
+      payload,
+      workspaceHeader(workspaceId),
+    )
+    return data
+  },
+  /** `environment` is the one the person was shown, and `confirmed` that they
+   *  know real documents will go out with nobody checking them. */
+  saveMode: async (
+    issuer: string,
+    payload: { automatic: boolean; environment: FiscalEnvironment; confirmed: boolean },
+  ): Promise<FiscalIssuerSetup> => {
+    const { data } = await api.put(`/fiscal-documents/issuers/${issuer}/mode`, payload)
+    return data
+  },
+  /** Null for the usual document. */
+  client: async (payeeId: string, documentType: string | null): Promise<FiscalClientCheck> => {
+    const { data } = await api.get(`/fiscal-documents/clients/${payeeId}`, {
+      params: documentType ? { document_type: documentType } : {},
+    })
+    return data
+  },
+  /** What an invoice generates. */
+  need: async (invoiceId: string): Promise<FiscalNeed> => {
+    const { data } = await api.get(`/fiscal-documents/invoices/${invoiceId}`)
+    return data
+  },
+  /** A document type, "none", or null for as its lines say. */
+  saveNeed: async (invoiceId: string, documentType: string | null): Promise<FiscalNeed> => {
+    const { data } = await api.put(`/fiscal-documents/invoices/${invoiceId}`, {
+      document_type: documentType,
+    })
+    return data
+  },
+  setup: async (issuer: string): Promise<FiscalIssuerSetup> => {
+    const { data } = await api.get(`/fiscal-documents/issuers/${issuer}/setup`)
+    return data
+  },
+  /** Replaces the whole config. */
+  saveSetup: async (
+    issuer: string,
+    payload: { environment: FiscalEnvironment; config: FiscalConfig },
+  ): Promise<FiscalIssuerSetup> => {
+    const { data } = await api.put(`/fiscal-documents/issuers/${issuer}/setup`, payload)
+    return data
+  },
+  /** What the issuer signs with, all of it together: it replaces what was there. */
+  saveSealed: async (issuer: string, values: Record<string, File | string>): Promise<FiscalIssuerSetup> => {
+    const formData = new FormData()
+    for (const [key, value] of Object.entries(values)) formData.append(key, value)
+    const { data } = await api.put(`/fiscal-documents/issuers/${issuer}/credentials`, formData)
+    return data
+  },
+  removeSealed: async (issuer: string): Promise<void> => {
+    await api.delete(`/fiscal-documents/issuers/${issuer}/credentials`)
+  },
+  options: async (
+    issuer: string,
+    payload: { field: string; query: string; config: FiscalConfig },
+  ): Promise<FiscalOption[]> => {
+    const { data } = await api.post(`/fiscal-documents/issuers/${issuer}/options`, payload, readOnly)
+    return data
+  },
+  /** Contacts the issuer with what is saved. Issues nothing. */
+  check: async (issuer: string, environment: FiscalEnvironment): Promise<FiscalCheck> => {
+    const { data } = await api.post(
+      `/fiscal-documents/issuers/${issuer}/check`,
+      { environment },
+      readOnly,
+    )
+    return data
+  },
+  /** What would be issued and what it still needs. Issues nothing. */
+  preview: async (payload: FiscalIssuePayload): Promise<FiscalPreview> => {
+    const { data } = await api.post('/fiscal-documents/preview', payload, readOnly)
+    return data
+  },
+  /** `environment` is the one the person was shown. The answer may still be
+   *  waiting or refused: its `status` says. */
+  issue: async (
+    payload: FiscalIssuePayload & { environment: FiscalEnvironment },
+  ): Promise<FiscalDocument> => {
+    const { data } = await api.post('/fiscal-documents', payload)
+    return data
+  },
+  /** Asked for, not necessarily done: the document that comes back tells. */
+  cancel: async (
+    id: string,
+    payload: { reason: string; reason_code?: string },
+  ): Promise<FiscalDocument> => {
+    const { data } = await api.post(`/fiscal-documents/${id}/cancel`, payload)
+    return data
+  },
+  /** Newest first. */
+  ofInvoice: async (invoiceId: string): Promise<FiscalDocument[]> => {
+    const { data } = await api.get('/fiscal-documents', { params: { invoice_id: invoiceId } })
+    return data.items
+  },
+  /** Of one environment: the one issued in now, unless told. */
+  list: async (
+    params: FiscalDocumentFilters & {
+      status?: FiscalDocumentGroup
+      limit?: number
+      offset?: number
+    },
+  ): Promise<{ items: FiscalDocument[]; total: number }> => {
+    const { data } = await api.get('/fiscal-documents', { params })
+    return data
+  },
+  facets: async (params: FiscalDocumentFilters): Promise<FiscalDocumentFacets> => {
+    const { data } = await api.get('/fiscal-documents/facets', { params })
+    return data
+  },
+  /** One file with the XML and the PDF of all that the filters list. Says how
+   *  many files aren't in it. A refusal is thrown with its `code`. */
+  downloadArchive: async (
+    params: FiscalDocumentFilters & { status?: FiscalDocumentGroup },
+  ): Promise<{ missing: number }> => {
+    const { data, headers } = await api
+      .get('/fiscal-documents/archive', { params, responseType: 'blob' })
+      .catch(async (error) => {
+        // A blob was asked for, so the reason comes as one too.
+        if (axios.isAxiosError(error) && error.response?.data instanceof Blob) {
+          error.response.data = await error.response.data
+            .text()
+            .then(JSON.parse)
+            .catch(() => null)
+        }
+        throw error
+      })
+    const url = URL.createObjectURL(new Blob([data], { type: 'application/zip' }))
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download =
+      /filename="?([^";]+)"?/.exec(String(headers['content-disposition'] ?? ''))?.[1] ??
+      'fiscal-documents.zip'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    URL.revokeObjectURL(url)
+    return { missing: Number(headers['x-files-missing'] ?? 0) }
+  },
+  /** Asks the issuer how it stands. */
+  refresh: async (id: string): Promise<FiscalDocument> => {
+    const { data } = await api.post(`/fiscal-documents/${id}/refresh`)
+    return data
+  },
+}
+
 export const invoices = {
   facets: async (year?: number, direction?: InvoiceDirection): Promise<InvoiceFacets> => {
     const { data } = await api.get('/invoices/facets', {
@@ -3602,7 +3958,7 @@ export const invoices = {
     })
     return data
   },
-  list: async (params?: { state?: string; year?: number; direction?: InvoiceDirection; payee_id?: string; schedule_id?: string; q?: string; limit?: number } | Record<string, unknown>): Promise<Invoice[]> => {
+  list: async (params?: { state?: string; year?: number; direction?: InvoiceDirection; payee_id?: string; schedule_id?: string; q?: string; fiscal?: 'missing'; limit?: number; offset?: number } | Record<string, unknown>): Promise<Invoice[]> => {
     const cleanParams = params && !('queryKey' in params) ? params : undefined
     const { data } = await api.get('/invoices', { params: cleanParams })
     return data

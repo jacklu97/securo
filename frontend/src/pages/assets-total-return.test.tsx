@@ -15,6 +15,7 @@ const api = vi.hoisted(() => ({
 vi.mock('@/lib/api', () => api)
 vi.mock('@/hooks/use-display-locale', () => ({
   useDisplayLocale: () => 'en-US',
+  useDisplayLocaleSettled: () => true,
   useDateLocale: () => 'en-US',
 }))
 vi.mock('@/hooks/use-privacy-mode', () => ({
@@ -63,9 +64,22 @@ describe('Holding total return', () => {
     expect(await screen.findByText(t('assets.colTotalReturn'))).toBeVisible()
     const row = (await screen.findByText('Partial Holding')).closest('.grid') as HTMLElement
     expect(within(row).getByText('+$200.00')).toBeVisible()
-    expect(within(row).getByText('+5.0%')).toBeVisible()
+    expect(within(row).getByText('+5.00%')).toBeVisible()
     expect(within(row).getByTestId('holding-unrealized')).toHaveTextContent(
       `${t('assets.unrealized')} +$100.00`,
+    )
+    expect(within(row).queryByTestId('holding-income')).not.toBeInTheDocument()
+  })
+
+  it('counts what the holding paid out and shows that part', async () => {
+    api.assets.list.mockResolvedValue([{ ...PARTIALLY_SOLD, payout_total: 40 }])
+    renderWithProviders(<AssetsPage />)
+
+    const row = (await screen.findByText('Partial Holding')).closest('.grid') as HTMLElement
+    expect(within(row).getByText('+$240.00')).toBeVisible()
+    expect(within(row).getByText('+6.00%')).toBeVisible()
+    expect(within(row).getByTestId('holding-income')).toHaveTextContent(
+      `${t('assets.payouts')} +$40.00`,
     )
   })
 })

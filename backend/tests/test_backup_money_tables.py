@@ -9,7 +9,7 @@ import io
 import json
 import uuid
 import zipfile
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
@@ -21,6 +21,9 @@ from app.models.account import Account
 from app.models.account_card import AccountCard
 from app.models.account_reserved_balance import AccountReservedBalance
 from app.models.asset import Asset
+from app.models.asset_income import AssetIncome
+from app.models.asset_split_suggestion import AssetSplitSuggestion
+from app.services.asset_income_service import paid_on_value
 from app.models.asset_transaction import AssetTransaction
 from app.models.asset_value import AssetValue
 from app.models.budget import Budget
@@ -137,8 +140,52 @@ async def _seed_money(
         masked_number="4242",
         label="Additional card",
     )
-    session.add_all([opening, payment, recurring, reserved, card])
+    dividend = Transaction(
+        id=uuid.uuid4(),
+        user_id=user.id,
+        workspace_id=workspace.id,
+        account_id=checking.id,
+        description="Rent from Home",
+        amount=Decimal("80.00"),
+        currency="USD",
+        date=date(2026, 6, 5),
+        effective_date=date(2026, 6, 5),
+        type="credit",
+        source="manual",
+        status="posted",
+    )
+    session.add_all([opening, payment, recurring, reserved, card, dividend])
     await session.flush()
+    # A payout linked to a credit, and one entered on the holding (#2457).
+    session.add_all(
+        [
+            AssetIncome(
+                workspace_id=workspace.id,
+                asset_id=home.id,
+                income_type="other",
+                currency="USD",
+                amount=Decimal("100.00"),
+                tax_withheld=Decimal("20.00"),
+                # Paid on the credit's date, read through it.
+                date=None,
+                cash_transaction_id=dividend.id,
+                cash_amount=Decimal("80.00"),
+                cash_basis="net",
+            ),
+            AssetIncome(
+                workspace_id=workspace.id,
+                asset_id=home.id,
+                income_type="other",
+                # Recorded before the asset's currency changed: the restore
+                # must keep the row's own currency, not take the asset's.
+                currency="EUR",
+                amount=Decimal("55.55"),
+                tax_withheld=Decimal("0"),
+                date=date(2026, 5, 5),
+                ex_date=date(2026, 5, 1),
+            ),
+        ]
+    )
     session.add_all(
         [
             RecurringTransactionCategoryLine(
@@ -292,7 +339,31 @@ async def _money(session: AsyncSession, workspace_id: uuid.UUID) -> dict:
             )
         ).scalars()
     )
+    assets = {
+        a.id: a.name
+        for a in (
+            await session.execute(select(Asset).where(Asset.workspace_id == workspace_id))
+        ).scalars()
+    }
+    incomes = sorted(
+        (
+            assets[row.asset_id],
+            row.income_type,
+            row.currency,
+            row.amount,
+            row.tax_withheld,
+            paid_on_value(row, transactions.get(row.cash_transaction_id)),
+            row.ex_date,
+            transactions[row.cash_transaction_id].description if row.cash_transaction_id else "",
+            row.cash_amount or Decimal("0"),
+            row.cash_basis,
+        )
+        for row in (
+            await session.execute(select(AssetIncome).where(AssetIncome.workspace_id == workspace_id))
+        ).scalars()
+    )
     return {
+        "incomes": incomes,
         "balances": balances,
         "reserved": reserved,
         "cards": cards,
@@ -336,6 +407,11 @@ async def test_round_trip_into_a_new_workspace_keeps_every_amount(
     assert before["allocations"][0][4] == Decimal("167.76")
     assert before["allocations"][0][5] == MORTGAGE_PRINCIPAL_SOURCE
     assert before["cards"] == [("Checking", "4242", "Additional card")]
+    assert len(before["incomes"]) == 2
+    # The linked payout reads its date from the credit, before and after.
+    assert ("Home", "other", "USD", Decimal("100.00"), Decimal("20.00"), date(2026, 6, 5)) in [
+        row[:6] for row in before["incomes"]
+    ]
     assert before["reserved"] == [("Checking", "cofrinho-1", "Emergency fund", "USD", Decimal("1250.40"))]
 
     archive = await client.get("/api/export/backup", headers=auth_headers)
@@ -354,6 +430,80 @@ async def test_round_trip_into_a_new_workspace_keeps_every_amount(
 
     after = await _money(session, uuid.UUID(body["workspace_id"]))
     assert after == before
+
+
+async def test_round_trip_keeps_split_suggestions_and_how_they_were_answered(
+    client: AsyncClient,
+    auth_headers,
+    session: AsyncSession,
+    test_user: User,
+    test_workspace: Workspace,
+):
+    """A dismissed suggestion must stay dismissed, or the same jump comes back."""
+    asset = Asset(
+        id=uuid.uuid4(), user_id=test_user.id, workspace_id=test_workspace.id, name="Lyxor",
+        type="stock", currency="EUR", valuation_method="market_price", ticker="LYP5.DE",
+        units=Decimal("1.63"), position=0,
+    )
+    session.add(asset)
+    await session.flush()
+    asset_id = asset.id
+    answered_at = datetime(2026, 11, 3, 9, 30, tzinfo=timezone.utc)
+    split = AssetTransaction(
+        asset_id=asset.id, workspace_id=test_workspace.id, kind="split", quantity=Decimal("0"),
+        price=Decimal("0"), fee=Decimal("0"), date=date(2026, 8, 1), old_units=2, new_units=3, source="manual",
+    )
+    session.add(split)
+    await session.flush()
+    split_id = split.id
+    undo = {
+        "status": "pending", "resolved_at": None, "split": ["2026-08-01", "1.5"], "last_price": None,
+        "prices": [["2026-08-01", "497.92", "331.946667"]],
+    }
+    for day, old, new, source, status, resolved in [
+        (date(2026, 10, 27), 1, 100, "estimated", "pending", None),
+        (date(2026, 9, 1), 1, 10, "listed", "dismissed", answered_at),
+        (date(2026, 8, 1), 2, 3, "listed", "accepted", answered_at),
+    ]:
+        session.add(
+            AssetSplitSuggestion(
+                workspace_id=test_workspace.id, asset_id=asset.id, ticker="LYP5.DE", date=day,
+                old_units=old, new_units=new, source=source, status=status,
+                price_before=Decimal("497.92"), price_after=Decimal("5.000000"), resolved_at=resolved,
+                split_id=split_id if status == "accepted" else None, undo=undo if status == "accepted" else None,
+            )
+        )
+    await session.commit()
+
+    archive = await client.get("/api/export/backup", headers=auth_headers)
+    assert archive.status_code == 200
+    restored_id = await _restore_into_a_new_workspace(client, auth_headers, archive.content)
+
+    session.expire_all()
+    rows = (
+        await session.execute(
+            select(AssetSplitSuggestion, Asset)
+            .join(Asset, Asset.id == AssetSplitSuggestion.asset_id)
+            .where(AssetSplitSuggestion.workspace_id == restored_id)
+            .order_by(AssetSplitSuggestion.date)
+        )
+    ).all()
+    assert [
+        (a.name, s.date, s.old_units, s.new_units, s.source, s.status, s.price_before, s.price_after, s.ticker,
+         s.resolved_at is not None)
+        for s, a in rows
+    ] == [
+        ("Lyxor", date(2026, 8, 1), 2, 3, "listed", "accepted", Decimal("497.92"), Decimal("5"), "LYP5.DE", True),
+        ("Lyxor", date(2026, 9, 1), 1, 10, "listed", "dismissed", Decimal("497.92"), Decimal("5"), "LYP5.DE", True),
+        ("Lyxor", date(2026, 10, 27), 1, 100, "estimated", "pending", Decimal("497.92"), Decimal("5"), "LYP5.DE", False),
+    ]
+    assert all(a.workspace_id == restored_id and a.id != asset_id for _, a in rows)
+    # The answered one points at the restored split, and can still be taken back.
+    restored_split = await session.scalar(
+        select(AssetTransaction.id).where(AssetTransaction.workspace_id == restored_id)
+    )
+    assert restored_split not in (None, split_id)
+    assert [(s.split_id, s.undo) for s, _ in rows] == [(restored_split, undo), (None, None), (None, None)]
 
 
 async def test_round_trip_into_the_current_workspace_keeps_every_amount(
@@ -625,10 +775,30 @@ async def test_round_trip_keeps_the_currency_a_budget_was_typed_in(
 
     archive = await client.get("/api/export/backup", headers=auth_headers)
     assert archive.status_code == 200
-    assert backup_service.FORMAT_VERSION == "1.2"
+    assert backup_service.FORMAT_VERSION == "1.6"
 
     restored_workspace_id = await _restore_into_a_new_workspace(
         client, auth_headers, archive.content
     )
 
     assert await _budget_rows(session, restored_workspace_id) == [(Decimal("900.00"), "EUR")]
+
+
+async def test_a_backup_from_a_newer_release_is_refused(
+    client: AsyncClient, auth_headers, session: AsyncSession, test_workspace: Workspace
+):
+    """A newer format can hold tables this release does not know: restoring
+    it would leave them out and still report success."""
+    archive = await client.get("/api/export/backup", headers=auth_headers)
+    assert archive.status_code == 200
+    newer = _patch_archive(archive.content, format_version="99.0")
+
+    restored = await client.post(
+        "/api/backups/restore-upload",
+        files={"file": ("backup.zip", newer, "application/zip")},
+        data={"content": "both", "mode": "new_workspace"},
+        headers=auth_headers,
+    )
+
+    assert restored.status_code == 400
+    assert "newer Securo" in restored.json()["detail"]

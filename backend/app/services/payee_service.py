@@ -1,4 +1,5 @@
 import uuid
+from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal
 from typing import Optional, cast
@@ -8,7 +9,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.payee import Payee, PayeeMapping, PayeeTaxId
-from app.models.transaction import Transaction
+from app.models.transaction import Transaction, mark_payee_removed
+from app.models.recurring_transaction import RecurringTransaction
 from app.models.category import Category
 from app.fiscal.registry import TaxIdKind, format_for_display, normalise_and_validate
 from app.schemas.payee import PayeeCreate, PayeeUpdate
@@ -401,6 +403,15 @@ async def _apply_tax_ids(
     await session.flush()
 
 
+def written_details(details: Optional[Mapping[str, str | bool]]) -> Optional[dict[str, str | bool]]:
+    """Without the blanks. An empty one is a client whose details were cleared,
+    and `None` one nobody ever filled in."""
+    if details is None:
+        return None
+    said = {k: v.strip() if isinstance(v, str) else v for k, v in details.items()}
+    return {key: value for key, value in said.items() if value}
+
+
 async def create_payee(
     session: AsyncSession,
     workspace_id: uuid.UUID,
@@ -424,6 +435,7 @@ async def create_payee(
 
     fields = data.model_dump(exclude={"tax_ids"})
     fields["name"] = name
+    fields["fiscal_details"] = written_details(data.fiscal_details)
     # Stamped here rather than taken from the request: this is the path a
     # person went through a form to reach.
     payee = Payee(user_id=user_id, workspace_id=workspace_id, source="manual", **fields)
@@ -441,13 +453,22 @@ async def create_payee(
     return payee
 
 
-async def update_payee(
-    session: AsyncSession, payee_id: uuid.UUID, workspace_id: uuid.UUID, data: PayeeUpdate
-) -> Optional[Payee]:
-    payee = await get_payee(session, payee_id, workspace_id)
-    if not payee:
-        return None
+async def name_is_taken(session: AsyncSession, payee: Payee, name: str) -> bool:
+    """Whether another payee of the same workspace has this name."""
+    other = await session.scalar(
+        select(Payee.id)
+        .where(
+            Payee.workspace_id == payee.workspace_id,
+            _same_name_as(name),
+            Payee.id != payee.id,
+        )
+        .limit(1)
+    )
+    return other is not None
 
+
+async def apply_update(session: AsyncSession, payee: Payee, data: PayeeUpdate) -> None:
+    """`update_payee` for a caller that saves something else with it. Doesn't commit."""
     update_data = data.model_dump(exclude_unset=True)
     # Documents are handled separately: they live in their own table and are
     # replaced as a set, not assigned onto the payee row.
@@ -459,22 +480,26 @@ async def update_payee(
         if not name:
             raise ValueError("Payee name cannot be empty")
         update_data["name"] = name
-        existing = await session.execute(
-            select(Payee).where(
-                Payee.workspace_id == workspace_id,
-                _same_name_as(name),
-                Payee.id != payee_id,
-            )
-        )
-        if existing.scalar_one_or_none():
+        if await name_is_taken(session, payee, name):
             raise ValueError("duplicate_payee_name")
+
+    if "fiscal_details" in update_data:
+        update_data["fiscal_details"] = written_details(update_data["fiscal_details"])
 
     for key, value in update_data.items():
         setattr(payee, key, value)
 
     if tax_ids is not None:
-        await _apply_tax_ids(session, payee, workspace_id, data.tax_ids or [])
+        await _apply_tax_ids(session, payee, payee.workspace_id, data.tax_ids or [])
 
+
+async def update_payee(
+    session: AsyncSession, payee_id: uuid.UUID, workspace_id: uuid.UUID, data: PayeeUpdate
+) -> Optional[Payee]:
+    payee = await get_payee(session, payee_id, workspace_id)
+    if not payee:
+        return None
+    await apply_update(session, payee, data)
     await session.commit()
     await session.refresh(payee)
     return payee
@@ -517,6 +542,30 @@ async def _live_schedule_count(session: AsyncSession, payee_ids: list[uuid.UUID]
     return int(result.scalar_one())
 
 
+async def _unlink_transactions(session: AsyncSession, payee_ids: list[uuid.UUID]) -> None:
+    """Take deleted payees off their transactions.
+
+    A synced row records the removal (`mark_payee_removed`), so a later
+    sync does not link it to a name its payload now reads. The rows are
+    locked first: their flush unlinks by id, so an edit moving one to
+    another payee in the meantime would otherwise lose its payee.
+    """
+    synced = await session.execute(
+        select(Transaction)
+        .where(Transaction.payee_id.in_(payee_ids), Transaction.source == "sync")
+        .with_for_update()
+    )
+    for row in synced.scalars():
+        mark_payee_removed(row)
+        row.payee_id = None
+    await session.flush()
+    await session.execute(
+        update(Transaction)
+        .where(Transaction.payee_id.in_(payee_ids))
+        .values(payee_id=None)
+    )
+
+
 async def delete_payee(session: AsyncSession, payee_id: uuid.UUID, workspace_id: uuid.UUID) -> bool:
     payee = await get_payee(session, payee_id, workspace_id)
     if not payee:
@@ -533,12 +582,9 @@ async def delete_payee(session: AsyncSession, payee_id: uuid.UUID, workspace_id:
             f"payee_has_invoices:{invoiced}"
         )
 
-    # Null out transaction references
-    await session.execute(
-        update(Transaction)
-        .where(Transaction.payee_id == payee_id)
-        .values(payee_id=None)
-    )
+    await _unlink_transactions(session, [payee_id])
+
+    await session.execute(update(RecurringTransaction).where(RecurringTransaction.workspace_id == workspace_id, RecurringTransaction.payee_id == payee_id).values(payee_id=None))
 
     # Delete mappings pointing to this payee
     await session.execute(
@@ -564,12 +610,9 @@ async def bulk_delete_payees(session: AsyncSession, workspace_id: uuid.UUID, pay
     if invoiced:
         raise ValueError(f"payee_has_invoices:{invoiced}")
 
-    # Null out transaction references
-    await session.execute(
-        update(Transaction)
-        .where(Transaction.payee_id.in_(valid_ids))
-        .values(payee_id=None)
-    )
+    await _unlink_transactions(session, valid_ids)
+
+    await session.execute(update(RecurringTransaction).where(RecurringTransaction.workspace_id == workspace_id, RecurringTransaction.payee_id.in_(valid_ids)).values(payee_id=None))
 
     # Delete mappings pointing to this payee
     await session.execute(
@@ -621,6 +664,7 @@ async def merge_payees(
         .where(Transaction.payee_id.in_(source_ids))
         .values(payee_id=target_id)
     )
+    await session.execute(update(RecurringTransaction).where(RecurringTransaction.workspace_id == workspace_id, RecurringTransaction.payee_id.in_(source_ids)).values(payee_id=target_id))
     reassigned = cast(CursorResult, result).rowcount
 
     # Invoices follow the merge for the same reason transactions do: the
@@ -674,6 +718,9 @@ async def merge_payees(
                 if document.kind not in held_kinds:
                     held_kinds.add(document.kind)
                     target.tax_ids.append(document)
+            # Whole or not at all: half an address of each is nobody's.
+            if source.fiscal_details and not target.fiscal_details:
+                target.fiscal_details = source.fiscal_details
             await session.delete(source)
 
     await session.commit()

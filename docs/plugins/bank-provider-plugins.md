@@ -165,6 +165,19 @@ workspace's calendar days, for example with
 before it don't send the key. A workspace that changes its timezone only
 re-dates the transactions inside the window the plugin reads again.
 
+`context.securo["languages"]` lists the languages that the people who can
+act on the connection read Securo in: the workspace's owners and editors and
+its external manager, the people who also get the connection's
+notifications. Each language appears once, sorted, as the account's language
+code (`["en", "pt-BR"]`); an account without one, or with something there
+that isn't a code, counts as `en`, viewers are left out, and with nobody
+left it is `["en"]`, never empty. It holds only the codes, nothing else
+about the people. A plugin can then send the texts people read in just
+these languages, with English as the fallback.
+Every call made for a connection gets it (`sync`, routines, signing in);
+Securo versions before it don't send the key, so read it with
+`context.securo.get("languages", ["en"])`.
+
 It returns:
 
 ```json
@@ -176,6 +189,30 @@ It returns:
 ```
 
 `secrets` is optional (a rotated token, say). `data` is the payload.
+
+Any call made for a connection (`sync`, a `routine`) may also return
+`notifications`, to tell the person something without failing the call: a
+payment it couldn't record, a token that runs out soon. Each names a kind the
+manifest declares in `contributes.notifications` (with its `mode`, `event`
+or `condition`), a `key`, its `text` and, optionally, a `link` to the
+connection or to an account or transaction it synced, by external id (only
+an integration that `provides` records has those):
+
+```json
+"notifications": [
+  {"kind": "needs-review", "key": "payment-123",
+   "text": {"en": "A payment needs its details.", "pt-BR": "Um pagamento precisa dos detalhes."},
+   "link": {"transaction": "payment-123"}}
+]
+```
+
+Leave it out when the call didn't check; a list, even empty, is all that
+holds now. An event is told once however often it comes back, so return one
+that matters on a few calls in a row: Securo doesn't try again on its own if
+it couldn't store it. A Securo older than the one that brings notifications refuses a
+manifest that declares them, so set `min_securo_version` to that Securo: the
+catalog then keeps offering older Securos your previous release. The rules are in
+[ADR 0098](../adr/0098-plugins-raise-notifications.md).
 
 ### The payload
 

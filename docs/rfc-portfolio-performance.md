@@ -186,7 +186,7 @@ telling *money moved* apart from *market moved*:
 | Market-priced (ticker) holdings with a ledger | quantity held × stored daily close | each buy/sell on its own date, at `quantity × price ± fee`, converted with that day's FX rate |
 | Synced holdings whose provider trades reconcile | provider snapshots | each trade lands on the first snapshot whose share count reflects it, so a valuation update a day later is not mistaken for a gain or a loss |
 | Synced holdings without usable trades | provider snapshots | change in reported share count × new unit price. A unit price below 60% or above ~167% of the previous snapshot's is taken as a split, not a purchase. A value change alone never counts as a purchase |
-| Synced fixed income (CDB, LCI, Tesouro, COE…) | provider balance | with a reported share count, only a change in shares is a purchase or redemption, so a balance that dips and recovers is a market move; without one, a balance *decrease* is a redemption (withdrawal), so moving money to another holding is not a loss; a full redemption without trades pays out the last balance |
+| Synced fixed income (CDB, LCI, Tesouro, COE…) | provider balance | with a reported share count, only a change in shares is a purchase or redemption, so a balance that dips and recovers is a market move; without one, a balance *decrease* is a redemption (withdrawal), so moving money to another holding is not a loss; a full redemption without trades, once something proves it (ADR 0106), pays out the last balance |
 | Manual assets (property, private funds…) | user-entered values | first appearance is a contribution; a sale returns `sell_price` the day after `sell_date`, or the last value when no price was entered (an explicit 0 writes it off) |
 
 **Gross values.** Performance uses pre-tax values: income tax withheld on a
@@ -260,9 +260,8 @@ with the expected return worked out by hand:
 
 ## Known limitations
 
-- **Dividends are not counted** (see below). On the ex-date the price drop
-  shows as a loss and the cash paid out never appears, so dividend payers
-  look worse than they did.
+- **Dividends count only when recorded** on the holding or linked to their
+  credit (ADR 0100). One nobody recorded still shows as a loss on its ex-date.
 - **Splits** recorded as a `split` transaction change the shares held
   without moving money. Older ledgers that recorded the new shares as a buy
   at price 0 give the same result, as tested above.
@@ -312,13 +311,15 @@ with the expected return worked out by hand:
   shadow go negative would keep the spans equal; it is not done here.
 - **Benchmark fairness.** The Ibovespa is a total-return index (dividends
   reinvested), and the Índice DI compounds all of its income, so comparing
-  either with a price-only portfolio is unfair to the portfolio until
-  dividends land. `^GSPC` is price-only. For a portfolio of FIIs paying
+  either with a portfolio whose payouts are not recorded is unfair to the
+  portfolio. `^GSPC` is price-only. For a portfolio of FIIs paying
   about 0.7–1% a month, the gap is roughly 8–12 points a year.
 
 ## Future work: dividends and other income
 
-Not part of this change. Recorded here because it shapes the data model.
+Payouts are now recorded in a table of their own (ADR 0094) and counted as
+the model below says (ADR 0100). Expected income and reinvestment are still
+ideas. The rest of this section is the original note.
 
 ### The model
 
